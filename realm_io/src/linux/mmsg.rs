@@ -100,8 +100,7 @@ mod store {
         ///
         /// # Safety
         /// Each iovec must point to valid, exclusively writable storage that
-        /// outlives this header. Use the header only for receiving, without
-        /// calling its slice accessors.
+        /// outlives this header. Use the header only for receiving.
         pub unsafe fn with_raw_iovec(mut self, iov: &'iov mut [libc::iovec]) -> Self {
             self.store.msg_hdr.msg_iov = iov.as_mut_ptr();
             self.store.msg_hdr.msg_iovlen = iov.len() as _;

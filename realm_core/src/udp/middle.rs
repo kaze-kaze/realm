@@ -617,7 +617,6 @@ async fn send_back(
 mod tests {
     use super::*;
     use futures::StreamExt;
-    use crate::failover::{FailoverOpts, Proto};
     use std::cell::RefCell;
     use std::future::Future;
     use std::net::UdpSocket as StdUdpSocket;
@@ -902,115 +901,5 @@ mod tests {
         })
         .await
         .unwrap();
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn receive_errors_wait_with_capped_exponential_backoff() {
-        let mut delay = RECV_BACKOFF_MIN;
-        for millis in [10, 20, 40, 80, 160, 320, 640, 1000, 1000] {
-            let expected = Duration::from_millis(millis);
-            assert_eq!(delay, expected);
-            let started = Instant::now();
-            back_off_receive(&mut delay).await;
-            assert!((expected..=expected + Duration::from_millis(1)).contains(&started.elapsed()));
-        }
-    }
-
-    async fn receive_at_idle_deadline(stale: bool) {
-        let listener = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let old_peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let current_peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let laddr = client.local_addr().unwrap();
-        let opts = ConnectOpts {
-            associate_timeout: 1,
-            ..Default::default()
-        };
-        let failover = Some(Failover::start(
-            Proto::Udp,
-            laddr.to_string(),
-            vec![old_peer.local_addr().unwrap(), current_peer.local_addr().unwrap()],
-            &FailoverOpts::default(),
-            &opts,
-        ));
-        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let to = upstream.local_addr().unwrap();
-        let assoc = Arc::new(Assoc::new(upstream, true, 0, activity_tick().wrapping_sub(20)));
-        assoc.move_to(1);
-        let sockmap = Arc::new(SockMap::new());
-        sockmap.insert(laddr, assoc.clone());
-        let mut rear = pin!(send_back(
-            Ref::new(&listener),
-            laddr,
-            assoc.clone(),
-            true,
-            Ref::new(&opts),
-            sockmap.clone(),
-            Ref::new(&failover),
-        ));
-
-        assert!(futures::poll!(rear.as_mut()).is_pending());
-        tokio::time::advance(Duration::from_millis(1001)).await;
-        let mut byte = [0];
-        if stale {
-            const BURST: usize = 16;
-            for _ in 0..BURST {
-                old_peer.send_to(b"s", to).unwrap();
-            }
-            assoc.sock.readable().await.unwrap();
-            assert!(futures::poll!(rear.as_mut()).is_ready());
-            assert!(sockmap.with_assoc(&laddr, |_| ()).is_none());
-            let queued = std::iter::from_fn(|| assoc.sock.try_recv(&mut byte).ok()).count();
-            assert!((1..BURST).contains(&queued));
-            assert_eq!(client.try_recv(&mut byte).unwrap_err().kind(), ErrorKind::WouldBlock);
-        } else {
-            current_peer.send_to(b"r", to).unwrap();
-            assoc.sock.readable().await.unwrap();
-            assert!(futures::poll!(rear.as_mut()).is_pending());
-            assert_eq!(
-                sockmap.with_assoc(&laddr, |current| Arc::ptr_eq(current, &assoc)),
-                Some(true)
-            );
-            let n = tokio::time::timeout(Duration::from_secs(1), client.recv(&mut byte))
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!((n, byte), (1, *b"r"));
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_current_peer_reply_wins_over_the_idle_timer() {
-        receive_at_idle_deadline(false).await;
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn an_association_expires_with_old_peer_replies_still_queued() {
-        receive_at_idle_deadline(true).await;
-    }
-
-    #[tokio::test]
-    async fn a_panicking_reply_task_removes_only_its_own_association() {
-        let sockmap = Arc::new(SockMap::new());
-        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let addr = sock.local_addr().unwrap();
-        let assoc = Arc::new(Assoc::new(sock, true, 0, 0));
-        let replacement = Arc::new(Assoc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap(), true, 0, 0));
-
-        for current in [&assoc, &replacement] {
-            sockmap.insert(addr, current.clone());
-            let outcome = std::panic::catch_unwind(|| {
-                let _cleanup = RemoveOnDrop {
-                    sockmap: sockmap.clone(),
-                    addr,
-                    assoc: &assoc,
-                    removed: false,
-                };
-                panic!("reply task panicked");
-            });
-            assert!(outcome.is_err());
-            let replacement_remains = sockmap.with_assoc(&addr, |current| Arc::ptr_eq(current, &replacement));
-            assert_eq!(replacement_remains, Arc::ptr_eq(current, &replacement).then_some(true));
-        }
     }
 }

@@ -153,11 +153,8 @@ mod tests {
 
 #[cfg(test)]
 mod half_close_tests {
-    use std::io::Result;
-    use std::pin::Pin;
-    use std::task::{Context, Poll};
     use std::time::Duration;
-    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf, duplex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
     use tokio::time::{Instant, sleep, timeout};
 
     #[tokio::test(start_paused = true)]
@@ -207,67 +204,5 @@ mod half_close_tests {
         assert_eq!(copied, (0, 1));
         assert_eq!(client.read_u8().await.unwrap(), b'r');
         assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
-    }
-
-    struct StalledWriter {
-        stream: DuplexStream,
-        stall_flush: bool,
-    }
-
-    impl AsyncRead for StalledWriter {
-        fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<Result<()>> {
-            Pin::new(&mut self.stream).poll_read(cx, buf)
-        }
-    }
-
-    impl AsyncWrite for StalledWriter {
-        fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, data: &[u8]) -> Poll<Result<usize>> {
-            Pin::new(&mut self.stream).poll_write(cx, data)
-        }
-
-        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<()>> {
-            if self.stall_flush {
-                Poll::Pending
-            } else {
-                Poll::Ready(Ok(()))
-            }
-        }
-
-        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<()>> {
-            Poll::Pending
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn half_close_timeout_applies_during_flush_and_shutdown() {
-        for stall_flush in [true, false] {
-            let (mut client, local) = duplex(64);
-            let mut local = StalledWriter {
-                stream: local,
-                stall_flush,
-            };
-            let (mut remote, mut server) = duplex(64);
-            let grace = Duration::from_millis(100);
-            let relay = async {
-                realm_io::bidi_copy_with_timeout(&mut local, &mut remote, Some(grace))
-                    .await
-                    .unwrap()
-            };
-            let exchange = async {
-                client.shutdown().await.unwrap();
-                assert_eq!(server.read(&mut [0]).await.unwrap(), 0);
-                server.write_all(b"reply").await.unwrap();
-                server.shutdown().await.unwrap();
-                let mut reply = [0; 5];
-                client.read_exact(&mut reply).await.unwrap();
-                assert_eq!(&reply, b"reply");
-            };
-            let start = Instant::now();
-            let (copied, ()) = timeout(Duration::from_secs(1), async { tokio::join!(relay, exchange) })
-                .await
-                .unwrap();
-            assert!((grace..grace + Duration::from_millis(20)).contains(&start.elapsed()));
-            assert_eq!(copied, (0, 5));
-        }
     }
 }

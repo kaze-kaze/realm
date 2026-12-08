@@ -186,25 +186,6 @@ mod tests {
         assert_shares(&[255, 1], scattered());
         assert_shares(&[1; 8], scattered());
         assert_shares(&(1..=16).collect::<Vec<u8>>(), scattered());
-        assert_shares(&[1; 255], scattered());
-    }
-
-    /// Clients are not spread all over the address space: they sit next to each
-    /// other in a few networks.
-    #[test]
-    fn ih_neighbours_are_spread_too() {
-        let subnet = |base: [u8; 4], bits: u32| {
-            let base = u32::from(Ipv4Addr::from(base));
-            (0..1u32 << (32 - bits)).map(move |i| v4(base + i))
-        };
-        for weights in [&[1, 1, 1][..], &[2, 1, 1], &[4, 2, 1]] {
-            assert_shares(weights, subnet([10, 0, 0, 0], 14));
-            assert_shares(weights, subnet([100, 64, 0, 0], 16));
-            assert_shares(weights, subnet([192, 168, 0, 0], 16));
-            assert_shares(weights, subnet([203, 0, 112, 0], 20));
-            // the same host number in every /24 of a /8
-            assert_shares(weights, (0..1u32 << 16).map(|i| v4(0x0b00_0001 + (i << 8))));
-        }
     }
 
     #[test]

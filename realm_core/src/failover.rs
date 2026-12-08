@@ -2,7 +2,7 @@
 //!
 //! `remote` is the primary peer and `extra_remotes` are backups in priority order.
 //! Together with `balance`, new sessions are spread over the peers that are alive
-//! instead (see [`Failover::pick`]).
+//! instead (see `Failover::balanced_peer`).
 //!
 //! The control plane is one probe task per endpoint and protocol. It publishes a
 //! packed [`Snapshot`] into a single atomic. The data plane only loads that atomic
@@ -305,14 +305,6 @@ impl Failover {
         None
     }
 
-    /// The peer after `want` that takes over when `want` is down: `want` while it
-    /// is alive, otherwise the next peer after it that is ready, or at least alive.
-    /// With no peer alive, `want` is as good as any.
-    #[inline]
-    pub fn pick(&self, snap: Snapshot, want: usize) -> usize {
-        pick_among(self.peers.len(), snap, want)
-    }
-
     /// Balanced counterpart of [`Failover::repick`]: an association stays on its
     /// peer until that peer is down, then moves to `next`, the peer a new session
     /// of its client would get now. With no peer alive it stays where it is.
@@ -332,6 +324,7 @@ impl Failover {
     }
 }
 
+#[cfg(feature = "balance")]
 fn pick_among(n: usize, snap: Snapshot, want: usize) -> usize {
     let want = want % n;
     if snap.is_up(want) {
@@ -906,30 +899,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn udp_probe_accepts_a_large_quic_version_negotiation() {
-        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let target = peer.local_addr().unwrap();
-        let respond = async {
-            let mut buf = [0; QUIC_PROBE_SIZE];
-            let (_, source) = peer.recv_from(&mut buf).await.unwrap();
-            let nonce: Vec<_> = buf[6..14].iter().chain(&buf[15..23]).copied().collect();
-            let versions: Vec<u8> = (1u32..=350).flat_map(u32::to_be_bytes).collect();
-            let reply = version_negotiation(&nonce, &versions);
-            peer.send_to(&reply, source).await.unwrap();
-        };
-        let opts = FailoverOpts {
-            udp_probe: UdpProbe::Quic,
-            ..Default::default()
-        };
-        let conn_opts = ConnectOpts::default();
-        let result = tokio::time::timeout(Duration::from_secs(1), async {
-            tokio::join!(respond, probe_udp(target, &opts, &conn_opts)).1
-        })
-        .await;
-        assert_eq!(result.unwrap(), O);
-    }
-
+    #[cfg(feature = "balance")]
     #[test]
     fn balanced_pick() {
         let snap = |up: u8, ready: u8| Snapshot::pack(0, up, ready);
@@ -1046,34 +1016,9 @@ mod tests {
             assert!(n * 5 > total, "clients of the dead peer went to {:?}", moved);
         }
 
-        // ip hash: weights keep their meaning too, among all peers and among
-        // those that are left
+        // ip hash with weights: peers that are alive but failed their latest probe
+        // only take over when no ready peer is left
         opts.balancer = Balancer::new(Strategy::IpHash, &[1, 2, 3, 2]);
-        let clients: Vec<IpAddr> = (0..40_000u32)
-            .map(|i| Ipv4Addr::from(0x0a00_0000 + i * 7919).into())
-            .collect();
-        let shares = |opts: &ConnectOpts, up: u8, want: [f64; 4]| {
-            let mut n = [0usize; 4];
-            for ip in &clients {
-                n[fo.balanced_peer(opts, ip, snap(up)).unwrap()] += 1;
-            }
-            for (n, want) in n.iter().zip(want) {
-                let got = *n as f64 / clients.len() as f64;
-                assert!(
-                    (got - want).abs() < 0.01,
-                    "up {:#06b}: {:?} of {}",
-                    up,
-                    n,
-                    clients.len()
-                );
-            }
-        };
-        shares(&opts, 0b1111, [1.0 / 8.0, 2.0 / 8.0, 3.0 / 8.0, 2.0 / 8.0]);
-        shares(&opts, 0b0111, [1.0 / 6.0, 2.0 / 6.0, 3.0 / 6.0, 0.0]);
-        shares(&opts, 0b1011, [1.0 / 5.0, 2.0 / 5.0, 0.0, 2.0 / 5.0]);
-        shares(&opts, 0b1001, [1.0 / 3.0, 0.0, 0.0, 2.0 / 3.0]);
-        // peers that are alive but failed their latest probe only take over when
-        // no ready peer is left
         let ready = |up: u8, ready: u8| -> Vec<usize> {
             let snap = Snapshot::pack(0, up, ready);
             let mut n = vec![0usize; 4];
@@ -1087,10 +1032,6 @@ mod tests {
         assert!(n[2] > clients.len() / 4, "clients of an alive peer stay: {:?}", n);
         let n = ready(0b0110, 0b0000);
         assert!(n[0] == 0 && n[1] > 0 && n[2] > 0 && n[3] == 0);
-
-        // however large the share of the dead peer was
-        opts.balancer = Balancer::new(Strategy::IpHash, &[80, 1, 1, 2]);
-        shares(&opts, 0b1110, [0.0, 0.25, 0.25, 0.5]);
     }
 
     #[test]

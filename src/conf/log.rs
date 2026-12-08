@@ -33,12 +33,6 @@ impl std::str::FromStr for LogLevel {
     }
 }
 
-impl From<String> for LogLevel {
-    fn from(value: String) -> Self {
-        value.parse().unwrap_or_default()
-    }
-}
-
 impl From<LogLevel> for LevelFilter {
     fn from(x: LogLevel) -> Self {
         use LogLevel::*;

@@ -50,12 +50,6 @@ impl std::str::FromStr for DnsMode {
     }
 }
 
-impl From<String> for DnsMode {
-    fn from(value: String) -> Self {
-        value.parse().unwrap_or_default()
-    }
-}
-
 impl From<DnsMode> for LookupIpStrategy {
     fn from(mode: DnsMode) -> Self {
         match mode {
@@ -101,12 +95,6 @@ impl std::str::FromStr for DnsProtocol {
             "tcp+udp" | "tcp_and_udp" => Ok(TcpAndUdp),
             _ => Err("expected one of: tcp, udp, tcp+udp | tcp_and_udp"),
         }
-    }
-}
-
-impl From<String> for DnsProtocol {
-    fn from(value: String) -> Self {
-        value.parse().unwrap_or_default()
     }
 }
 

@@ -63,15 +63,6 @@ impl Startup {
     }
 }
 
-pub fn scan() -> CmdInput {
-    let (input, startup) = scan_startup();
-    if !matches!(input, CmdInput::None) {
-        startup.setup_nofile();
-    }
-    startup.enter();
-    input
-}
-
 /// Read startup options without forking, so the caller can check its listeners first.
 pub fn scan_startup() -> (CmdInput, Startup) {
     let ver = format!("{} {}", VERSION, FEATURES);

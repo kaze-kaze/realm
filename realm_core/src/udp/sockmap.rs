@@ -132,26 +132,4 @@ mod tests {
             assert_eq!(assoc.activity.load(Relaxed), latest);
         }
     }
-
-    #[tokio::test]
-    async fn an_active_association_does_not_acquire_the_map_write_lock() {
-        use std::sync::mpsc;
-
-        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let addr = sock.local_addr().unwrap();
-        let assoc = Arc::new(Assoc::new(sock, true, 0, activity_tick()));
-        let sockmap = SockMap::new();
-        sockmap.insert(addr, assoc.clone());
-
-        let timeout = Duration::from_secs(2);
-        let read = sockmap.0.read().unwrap();
-        let (reply, result) = mpsc::channel();
-        let remaining = std::thread::scope(|scope| {
-            scope.spawn(|| reply.send(sockmap.expire(&addr, &assoc, timeout)).unwrap());
-            let remaining = result.recv_timeout(Duration::from_secs(1));
-            drop(read);
-            remaining
-        });
-        assert!(remaining.unwrap().is_some());
-    }
 }

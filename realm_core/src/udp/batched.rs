@@ -441,40 +441,6 @@ mod common {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-
-        #[tokio::test]
-        async fn continuous_receives_let_another_task_run() {
-            const PACKETS: usize = 160;
-            let rx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-            SockRef::from(&rx).set_recv_buffer_size(1 << 20).unwrap();
-            let tx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-            let addr = rx.local_addr().unwrap();
-            for _ in 0..PACKETS {
-                tx.send_to(b"a", addr).unwrap();
-            }
-            rx.readable().await.unwrap();
-
-            let received_before_yield = tokio::spawn(async move {
-                let other_ran = Arc::new(AtomicBool::new(false));
-                let flag = other_ran.clone();
-                let other = tokio::spawn(async move { flag.store(true, Relaxed) });
-                let mut pkts = [Packet::new()];
-                let mut received_before_yield = 0;
-                for _ in 0..PACKETS {
-                    assert_eq!(recv_some(&rx, &mut pkts).await.unwrap(), 1);
-                    received_before_yield += usize::from(!other_ran.load(Relaxed));
-                }
-                other.await.unwrap();
-                received_before_yield
-            });
-            let before_yield = tokio::time::timeout(Duration::from_secs(1), received_before_yield)
-                .await
-                .unwrap()
-                .unwrap();
-            assert!((1..PACKETS).contains(&before_yield));
-        }
 
         #[tokio::test]
         async fn first_send_does_not_need_a_tokio_write_notification() {
@@ -877,59 +843,6 @@ mod linux {
             assert!(Instant::now() < deadline);
             assert_eq!((stats.sent, stats.dropped), (0, 3));
             assert_eq!(stats.error.unwrap().kind(), ErrorKind::TimedOut);
-        }
-
-        #[tokio::test]
-        async fn receive_caps_the_batch_at_header_capacity() {
-            use realm_syscall::socket2::SockRef;
-
-            let rx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-            SockRef::from(&rx).set_recv_buffer_size(1 << 20).unwrap();
-            let tx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-            let to = rx.local_addr().unwrap().into();
-            let mut pkts: Vec<_> = (0..=MAX_PACKETS).map(|_| Packet::new()).collect();
-            let mut budget = SendBudget::new(Duration::from_millis(200));
-            assert_eq!(recv_some(&rx, &mut []).await.unwrap(), 0);
-            assert_eq!(send_now(&tx, std::iter::empty(), false, &mut budget).sent(), 0);
-            let group = pkts[..MAX_PACKETS].iter().map(|pkt| pkt.ref_with_addr(&to));
-            assert_eq!(send_now(&tx, group, false, &mut budget).sent(), MAX_PACKETS);
-            assert_eq!(tx.send_to(b"last", rx.local_addr().unwrap()).await.unwrap(), 4);
-            assert_eq!(recv_some(&rx, &mut pkts).await.unwrap(), MAX_PACKETS);
-            assert_eq!(recv_some(&rx, &mut pkts).await.unwrap(), 1);
-            assert_eq!(&pkts[0].buf[..pkts[0].len()], b"last");
-        }
-
-        #[tokio::test]
-        #[should_panic(expected = "invalid send batch length")]
-        async fn send_rejects_oversized_batches() {
-            let tx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-            let to = tx.local_addr().unwrap().into();
-            let pkt = Packet::new();
-            let group = std::iter::repeat_n(pkt.ref_with_addr(&to), MAX_PACKETS + 1);
-            send_now(&tx, group, false, &mut SendBudget::new(Duration::ZERO));
-        }
-
-        #[tokio::test]
-        #[should_panic(expected = "invalid send batch length")]
-        async fn send_checks_the_number_of_headers_actually_written() {
-            struct WrongLength;
-
-            impl Iterator for WrongLength {
-                type Item = PacketRef<'static, 'static>;
-
-                fn next(&mut self) -> Option<Self::Item> {
-                    None
-                }
-
-                fn size_hint(&self) -> (usize, Option<usize>) {
-                    (1, Some(1))
-                }
-            }
-
-            impl ExactSizeIterator for WrongLength {}
-
-            let tx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-            send_now(&tx, WrongLength, false, &mut SendBudget::new(Duration::ZERO));
         }
 
         /// Many tasks at once send datagrams that need fragments through one

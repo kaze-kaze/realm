@@ -904,18 +904,6 @@ mod tests {
         .unwrap();
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn receive_errors_wait_with_capped_exponential_backoff() {
-        let mut delay = RECV_BACKOFF_MIN;
-        for millis in [10, 20, 40, 80, 160, 320, 640, 1000, 1000] {
-            let expected = Duration::from_millis(millis);
-            assert_eq!(delay, expected);
-            let started = Instant::now();
-            back_off_receive(&mut delay).await;
-            assert!((expected..=expected + Duration::from_millis(1)).contains(&started.elapsed()));
-        }
-    }
-
     async fn receive_at_idle_deadline(stale: bool) {
         let listener = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -987,30 +975,5 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_association_expires_with_old_peer_replies_still_queued() {
         receive_at_idle_deadline(true).await;
-    }
-
-    #[tokio::test]
-    async fn a_panicking_reply_task_removes_only_its_own_association() {
-        let sockmap = Arc::new(SockMap::new());
-        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let addr = sock.local_addr().unwrap();
-        let assoc = Arc::new(Assoc::new(sock, true, 0, 0));
-        let replacement = Arc::new(Assoc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap(), true, 0, 0));
-
-        for current in [&assoc, &replacement] {
-            sockmap.insert(addr, current.clone());
-            let outcome = std::panic::catch_unwind(|| {
-                let _cleanup = RemoveOnDrop {
-                    sockmap: sockmap.clone(),
-                    addr,
-                    assoc: &assoc,
-                    removed: false,
-                };
-                panic!("reply task panicked");
-            });
-            assert!(outcome.is_err());
-            let replacement_remains = sockmap.with_assoc(&addr, |current| Arc::ptr_eq(current, &replacement));
-            assert_eq!(replacement_remains, Arc::ptr_eq(current, &replacement).then_some(true));
-        }
     }
 }

@@ -448,6 +448,39 @@ mod balanced {
         assert_eq!(hits(), (4, 10));
     }
 
+    /// With every peer down, new associations are still spread by the balancer: one
+    /// draw for each of them, not a second one that skips every other peer.
+    #[tokio::test]
+    async fn udp_all_down_draws_once() {
+        let _ = env_logger::try_init();
+        let relay = addr("127.0.0.1:31100");
+        let (hits_a, hits_b) = (Arc::<AtomicUsize>::default(), Arc::<AtomicUsize>::default());
+        tokio::spawn(udp_echo("127.0.0.1:31101", Default::default(), hits_a.clone()));
+        tokio::spawn(udp_echo("127.0.0.1:31102", Default::default(), hits_b.clone()));
+        // nobody answers the probes, while both peers do relay
+        let opts = FailoverOpts {
+            probe: vec![addr("127.0.0.1:31103"); 2],
+            ..opts(50, 50)
+        };
+        tokio::spawn(run_udp(balanced(
+            "127.0.0.1:31100",
+            &["127.0.0.1:31101", "127.0.0.1:31102"],
+            Strategy::RoundRobin,
+            opts,
+        )));
+        sleep(ms(800)).await;
+
+        let mut clients = Vec::new();
+        for _ in 0..40 {
+            let c = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            c.connect(relay).await.unwrap();
+            c.send(b"data:1").await.unwrap();
+            assert_eq!(udp_recv(&c, 500).await.as_deref(), Some(&b"data:1"[..]));
+            clients.push(c);
+        }
+        assert_eq!((hits_a.load(SeqCst), hits_b.load(SeqCst)), (20, 20));
+    }
+
     /// Sending for one client fails: the datagrams of other clients that were
     /// received along with its own are still forwarded.
     #[tokio::test]

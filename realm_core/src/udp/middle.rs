@@ -385,7 +385,9 @@ async fn associate_and_relay_with(
                 let raddr = match route {
                     Route::Failover(fo, snap) => {
                         let cur = assoc.peer();
-                        let next = if snap.is_up(cur) {
+                        // with no peer alive there is nowhere to move to, and asking the
+                        // balancer would use up a turn of its round robin
+                        let next = if snap.is_up(cur) || !snap.any_up() {
                             cur
                         } else {
                             match fo.balanced_peer(&conn_opts, &laddr.ip(), snap) {

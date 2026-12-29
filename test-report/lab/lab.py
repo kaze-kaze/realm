@@ -316,6 +316,12 @@ def events(p, since=0.0):
             kind = "down"
         elif " is up" in x:
             kind = "up"
+        elif " is avoided" in x:
+            kind = "avoided"
+        elif " is no longer avoided" in x:
+            kind = "unavoided"
+        elif " avoid list expired" in x:
+            kind = "expired"
         else:
             continue
         out.append((t, proto, kind, x.split("]", 5)[-1] if x.count("]") >= 5 else x))
@@ -367,6 +373,7 @@ def fo_conf(
     udp_timeout=30,
     v6=False,
     extra="",
+    avoid=None,
 ):
     addr = (lambda ns, p: f"[{ip6(ns)}]:{p}") if v6 else (lambda ns, p: f"{ip4(ns)}:{p}")
     s = f"""
@@ -396,4 +403,6 @@ hold = {hold}
         s += f'tcp_expect = "{tcp_expect}"\n'
     if udp_send is not None:
         s += f'udp_send = "{udp_send}"\n'
+    if avoid is not None:
+        s += f'avoid_file = "{avoid}"\n'
     return s

@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::SeqCst};
 use std::time::Duration;
@@ -58,20 +59,22 @@ async fn tcp_server(listen: &str, reply: &'static [u8], mute: Arc<AtomicBool>) {
         let mute = mute.clone();
         tokio::spawn(async move {
             let mut buf = [0u8; 64];
-            if s.read(&mut buf).await.unwrap_or(0) == 0 {
-                return;
+            while s.read(&mut buf).await.unwrap_or(0) > 0 {
+                if mute.load(SeqCst) {
+                    sleep(Duration::from_secs(30)).await;
+                    return;
+                }
+                let _ = s.write_all(reply).await;
             }
-            if mute.load(SeqCst) {
-                sleep(Duration::from_secs(30)).await;
-                return;
-            }
-            let _ = s.write_all(reply).await;
         });
     }
 }
 
 async fn tcp_ask(relay: &str) -> Option<Vec<u8>> {
-    let mut s = TcpStream::connect(relay).await.ok()?;
+    tcp_ask_on(&mut TcpStream::connect(relay).await.ok()?).await
+}
+
+async fn tcp_ask_on(s: &mut TcpStream) -> Option<Vec<u8>> {
     s.write_all(b"ping").await.ok()?;
     let mut buf = vec![0u8; 16];
     // windows retries a refused connect for ~2s, so the relay may spend
@@ -231,6 +234,78 @@ async fn udp_move_sticky_and_drop_late_replies() {
     d.send(b"data:5").await.unwrap();
     assert_eq!(udp_recv(&d, 500).await.as_deref(), Some(&b"data:5"[..]));
     assert_eq!(hits_a.load(SeqCst), 3);
+}
+
+/// An `avoid_file` for one test. The caller removes it.
+fn list_file(name: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("realm-avoid-{}-{}", std::process::id(), name))
+}
+
+/// The primary is on the avoid list: new connections go to the backup within a probe
+/// round, an established one stays. Off the list, new ones go back after `hold`.
+#[tokio::test]
+async fn tcp_avoided_primary_new_connections_use_spare_old_stay() {
+    let _ = env_logger::try_init();
+    let relay = "127.0.0.1:31110";
+    let list = list_file("tcp");
+    tokio::spawn(tcp_server("127.0.0.1:31111", b"OK-A", Default::default()));
+    tokio::spawn(tcp_server("127.0.0.1:31112", b"OK-B", Default::default()));
+    let opts = FailoverOpts {
+        avoid_file: Some(list.clone()),
+        ..opts(100, 100)
+    };
+    tokio::spawn(run_tcp(endpoint(relay, &["127.0.0.1:31111", "127.0.0.1:31112"], opts)));
+    sleep(ms(300)).await;
+
+    let mut old = TcpStream::connect(relay).await.unwrap();
+    assert_eq!(tcp_ask_on(&mut old).await.as_deref(), Some(&b"OK-A"[..]));
+
+    std::fs::write(&list, "v1 1\n127.0.0.1:31111\n").unwrap();
+    sleep(ms(400)).await;
+    assert_eq!(tcp_ask(relay).await.as_deref(), Some(&b"OK-B"[..]));
+    assert_eq!(tcp_ask_on(&mut old).await.as_deref(), Some(&b"OK-A"[..]));
+
+    std::fs::write(&list, "v1 2\n").unwrap();
+    sleep(ms(800)).await;
+    assert_eq!(tcp_ask(relay).await.as_deref(), Some(&b"OK-A"[..]));
+    let _ = std::fs::remove_file(list);
+}
+
+#[tokio::test]
+async fn udp_avoided_peer_keeps_existing_association() {
+    let _ = env_logger::try_init();
+    let relay = addr("127.0.0.1:31120");
+    let list = list_file("udp");
+    let (hits_a, hits_b) = (Arc::<AtomicUsize>::default(), Arc::<AtomicUsize>::default());
+    tokio::spawn(udp_echo("127.0.0.1:31121", Default::default(), hits_a.clone()));
+    tokio::spawn(udp_echo("127.0.0.1:31122", Default::default(), hits_b.clone()));
+    let opts = FailoverOpts {
+        avoid_file: Some(list.clone()),
+        ..opts(100, 100)
+    };
+    tokio::spawn(run_udp(endpoint(
+        "127.0.0.1:31120",
+        &["127.0.0.1:31121", "127.0.0.1:31122"],
+        opts,
+    )));
+    sleep(ms(300)).await;
+
+    let old = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    old.connect(relay).await.unwrap();
+    old.send(b"data:1").await.unwrap();
+    assert_eq!(udp_recv(&old, 500).await.as_deref(), Some(&b"data:1"[..]));
+    assert_eq!((hits_a.load(SeqCst), hits_b.load(SeqCst)), (1, 0));
+
+    std::fs::write(&list, "v1 1\n127.0.0.1:31121\n").unwrap();
+    sleep(ms(400)).await;
+    let new = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    new.connect(relay).await.unwrap();
+    for (c, hits) in [(&new, (1, 1)), (&old, (2, 1))] {
+        c.send(b"data:2").await.unwrap();
+        assert_eq!(udp_recv(c, 500).await.as_deref(), Some(&b"data:2"[..]));
+        assert_eq!((hits_a.load(SeqCst), hits_b.load(SeqCst)), hits);
+    }
+    let _ = std::fs::remove_file(list);
 }
 
 /// A QUIC server as far as the probe is concerned: answers an unknown version with a

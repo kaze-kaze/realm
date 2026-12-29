@@ -29,3 +29,7 @@ fall = 3
 window = 5
 rise = 5
 hold = 30
+# peers that are alive but that new sessions should avoid, written by another program:
+# "v1 <number>", then one ip:port of `remote` or `extra_remotes` per line. Not known to
+# 3.2.1 and earlier, which do not start with it.
+# avoid_file = "/run/realm/avoid"

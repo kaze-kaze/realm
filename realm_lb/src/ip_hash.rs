@@ -52,6 +52,10 @@ impl Balance for IpHash {
 }
 
 impl IpHash {
+    pub(crate) fn has_weight(&self, i: usize) -> bool {
+        self.scale.get(i).is_none_or(|x| x.is_finite())
+    }
+
     /// The peer of `ip` among those that `usable` accepts, `None` if there is none.
     ///
     /// It is what [`Balance::next`] gives while that peer is usable. Otherwise it

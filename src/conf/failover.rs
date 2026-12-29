@@ -61,6 +61,12 @@ pub struct FailoverConf {
     #[serde(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hold: Option<f64>,
+
+    // Positional configs depend on the order of the preceding fields.
+    /// Path of the list of peers to avoid. The file need not exist.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub avoid_file: Option<String>,
 }
 
 impl FailoverConf {
@@ -113,6 +119,10 @@ impl FailoverConf {
             Some(x) => fail(format!("udp_probe must be \"echo\" or \"quic\", got {:?}", x)),
         };
 
+        if self.avoid_file.as_deref() == Some("") {
+            fail("avoid_file must not be empty".into());
+        }
+
         let df = FailoverOpts::default();
         let bytes = |v: &Option<String>| v.as_deref().unwrap_or_default().as_bytes().to_vec();
         let opts = FailoverOpts {
@@ -127,6 +137,7 @@ impl FailoverConf {
             window: self.window.unwrap_or(df.window),
             rise: self.rise.unwrap_or(df.rise),
             hold: secs("hold", self.hold, df.hold),
+            avoid_file: self.avoid_file.as_ref().map(Into::into),
         };
 
         if opts.interval.is_zero() {
@@ -238,6 +249,44 @@ mod tests {
         assert_eq!(opts.timeout, Duration::from_millis(250));
         assert_eq!((opts.fall, opts.window, opts.rise), (2, 3, 4));
         assert_eq!(opts.hold, Duration::from_secs(10));
+    }
+
+    #[test]
+    fn avoid_file_is_optional_and_not_empty() {
+        let build = |s: &str| {
+            toml::from_str::<FailoverConf>(s)
+                .unwrap()
+                .build("l", &["192.0.2.1:1", "192.0.2.2:1"], true)
+                .avoid_file
+        };
+        assert_eq!(build(""), None);
+        // the file need not be there
+        let path = "/nonexistent/avoid";
+        assert_eq!(build(&format!("avoid_file = {:?}", path)), Some(path.into()));
+        let message = std::panic::catch_unwind(|| build(r#"avoid_file = """#))
+            .unwrap_err()
+            .downcast::<String>()
+            .unwrap();
+        assert!(message.contains("avoid_file must not be empty"), "{}", message);
+    }
+
+    /// A table given as a list depends on the order of the fields: new ones go last.
+    #[test]
+    fn positional_config_still_parses() {
+        let v3_2_1 = r#"["192.0.2.1:9", "192.0.2.2:9"], "ping", "OK", "hc:", "quic", 1, 0.5, 2, 3, 4, 10"#;
+        for (input, avoid_file) in [
+            (format!("[{}]", v3_2_1), None),
+            (format!(r#"[{}, "/run/avoid"]"#, v3_2_1), Some("/run/avoid".into())),
+        ] {
+            let conf: FailoverConf = serde_json::from_str(&input).unwrap();
+            let opts = conf.build("l", &["192.0.2.1:1", "192.0.2.2:1"], true);
+            assert_eq!(opts.probe.len(), 2);
+            assert_eq!((&opts.tcp_send[..], &opts.udp_send[..]), (&b"ping"[..], &b"hc:"[..]));
+            assert_eq!(opts.udp_probe, UdpProbe::Quic);
+            assert_eq!((opts.fall, opts.window, opts.rise), (2, 3, 4));
+            assert_eq!(opts.hold, Duration::from_secs(10));
+            assert_eq!(opts.avoid_file, avoid_file);
+        }
     }
 
     #[test]

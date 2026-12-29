@@ -16,11 +16,16 @@
 //! - failing back to a higher priority peer waits `hold` after the last switch,
 //!   unless the current peer is down;
 //! - when no peer is usable, the current choice is kept.
+//!
+//! Another program can ask new sessions to avoid a peer that is alive, by naming it in
+//! `avoid_file`. Such a peer is used while no other one is alive, and keeps the
+//! sessions it has. Leaving it waits for `hold` as well.
 
 use std::fmt::{Display, Formatter};
 use std::future::Future;
 use std::io::{Error, ErrorKind};
 use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::Arc;
 // no 64-bit atomics: 32-bit mips targets lack them
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -39,6 +44,9 @@ pub const MAX_PEERS: usize = 8;
 /// A probe round makes at most this many attempts (tcp connections, udp datagrams),
 /// spread evenly over `timeout` and only while nothing has answered.
 const TRIES: u32 = 3;
+
+/// An avoid list is dropped when its number has not changed for this long.
+const AVOID_TTL: Duration = Duration::from_secs(60);
 
 /// Failover options.
 #[derive(Debug, Clone)]
@@ -63,6 +71,9 @@ pub struct FailoverOpts {
     pub rise: u8,
     /// Minimum time before failing back to a higher priority peer.
     pub hold: Duration,
+    /// List of the peers that new sessions should avoid, written by another program and
+    /// read in every probe round: `v1 <number>`, then one `ip:port` per line.
+    pub avoid_file: Option<PathBuf>,
 }
 
 impl Default for FailoverOpts {
@@ -79,6 +90,7 @@ impl Default for FailoverOpts {
             window: 5,
             rise: 5,
             hold: Duration::from_secs(30),
+            avoid_file: None,
         }
     }
 }
@@ -92,6 +104,9 @@ impl Display for FailoverOpts {
         )?;
         if self.udp_probe == UdpProbe::Quic {
             write!(f, ", udp-probe=quic")?;
+        }
+        if let Some(path) = &self.avoid_file {
+            write!(f, ", avoid-file={}", path.display())?;
         }
         Ok(())
     }
@@ -125,13 +140,18 @@ impl Display for Proto {
     }
 }
 
-/// Packed health view: bits 0..8 up, bits 8..16 ready (up and latest probe ok), bits 16..24 active peer.
+/// Packed health view: bits 0..8 up, bits 8..16 ready (up and latest probe ok), bits 16..24 active peer,
+/// bits 24..32 avoided.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Snapshot(u32);
 
 impl Snapshot {
     fn pack(active: usize, up: u8, ready: u8) -> Self {
         Self((active as u32) << 16 | (ready as u32) << 8 | up as u32)
+    }
+
+    const fn with_avoided(self, avoid: u8) -> Self {
+        Self(self.0 & 0x00ff_ffff | (avoid as u32) << 24)
     }
 
     /// Peer that new sessions use.
@@ -152,6 +172,27 @@ impl Snapshot {
         self.0 >> (8 + i) & 1 == 1
     }
 
+    /// Peer is on the avoid list, alive or not.
+    #[inline]
+    pub const fn is_avoided(self, i: usize) -> bool {
+        self.0 >> (24 + i) & 1 == 1
+    }
+
+    /// Peer takes new sessions: it is alive and not avoided, or every peer that is
+    /// alive is avoided.
+    #[inline]
+    pub const fn is_open(self, i: usize) -> bool {
+        self.open() >> i & 1 == 1
+    }
+
+    const fn open(self) -> u8 {
+        let up = self.0 as u8;
+        match up & !((self.0 >> 24) as u8) {
+            0 => up,
+            clean => clean,
+        }
+    }
+
     /// At least one peer is alive.
     #[inline]
     pub const fn any_up(self) -> bool {
@@ -166,6 +207,9 @@ pub struct Failover {
     /// `balance` is on: peers share new sessions, none of them stands by.
     #[cfg(feature = "balance")]
     balanced: bool,
+    /// Peers with a weight above zero, as a bitmap: all of them without `balance`.
+    #[cfg(feature = "balance")]
+    weighted: u8,
 }
 
 impl Failover {
@@ -201,9 +245,18 @@ impl Failover {
         #[cfg(not(feature = "balance"))]
         let balanced = false;
 
-        let fsm = Fsm::new(peers.len(), opts);
-        let state = Arc::new(AtomicU32::new(fsm.snapshot().0));
+        let mut fsm = Fsm::new(peers.len(), opts);
         let peers: Box<[SocketAddr]> = peers.into();
+        // read before the first session: a restart must not send it to an avoided peer
+        let avoid = opts.avoid_file.clone().map(|path| {
+            let mut list = AvoidList::new(path, peers.clone());
+            let before = fsm.snapshot();
+            fsm.set_avoid(list.poll(Instant::now()));
+            fsm.start_clean();
+            log_changes(proto, &label, &peers, before, fsm.snapshot());
+            list
+        });
+        let state = Arc::new(AtomicU32::new(fsm.snapshot().0));
 
         tokio::spawn(monitor(
             Monitor {
@@ -215,6 +268,7 @@ impl Failover {
                 conn_opts: probe_conn_opts(conn_opts),
                 state: state.clone(),
                 balanced,
+                avoid,
             },
             fsm,
         ));
@@ -224,6 +278,8 @@ impl Failover {
             state,
             #[cfg(feature = "balance")]
             balanced,
+            #[cfg(feature = "balance")]
+            weighted: weighted(&conn_opts.balancer),
         }
     }
 
@@ -238,14 +294,35 @@ impl Failover {
     }
 
     /// Peer to dial after the peers in `tried` failed, if any is ready: by priority,
-    /// or with `balance` on (`ring`) the next one around after the last that was tried.
+    /// or with `balance` on (`ring`) the next one around after the last that was tried,
+    /// those of weight 0 last. Avoided peers come after all others.
     pub fn retry_peer(&self, snap: Snapshot, tried: &[usize], ring: bool) -> Option<usize> {
+        #[cfg(feature = "balance")]
+        let weighted = self.weighted;
+        #[cfg(not(feature = "balance"))]
+        let weighted = u8::MAX;
+
         let n = self.peers.len();
-        let ok = |i: &usize| snap.is_ready(*i) && !tried.contains(i);
-        match tried.last() {
-            Some(&last) if ring => (1..n).map(|k| (last + k) % n).find(ok),
-            _ => (0..n).find(ok),
-        }
+        let first = match tried.last() {
+            Some(&last) if ring => last + 1,
+            _ => 0,
+        };
+        (0..n)
+            .map(|k| (first + k) % n)
+            .filter(|i| snap.is_ready(*i) && !tried.contains(i))
+            // the first one of the smallest key
+            .min_by_key(|&i| (snap.is_avoided(i), weighted >> i & 1 == 0))
+    }
+
+    /// Peers that new sessions of a dead or avoided peer are shared by, as a bitmap.
+    /// A peer of weight 0 is only used while no peer with a weight is open.
+    #[cfg(feature = "balance")]
+    fn candidates(&self, snap: Snapshot) -> u8 {
+        let (open, ready) = (snap.open(), (snap.0 >> 8) as u8);
+        [self.weighted & open & ready, self.weighted & open, open & ready]
+            .into_iter()
+            .find(|&x| x != 0)
+            .unwrap_or(open)
     }
 
     /// Peer an existing udp association should use: stay unless its peer is down
@@ -263,12 +340,12 @@ impl Failover {
 
     /// With `balance` on: the peer for a new session from `src`.
     ///
-    /// It is the balancer's choice while that peer is alive, even right after one
-    /// failed probe, so `iphash` stays sticky. When it is down, what the dead peer
+    /// It is the balancer's choice while that peer is open, even right after one
+    /// failed probe, so `iphash` stays sticky. When it is down or avoided, what it
     /// would get is shared by the others in their own proportions instead of all
-    /// of it falling on its neighbour: round robin is asked again until it names a
-    /// ready peer, ip hash names the peer that comes next for `src` among the ready
-    /// ones, the same one every time, which keeps a client on one peer.
+    /// of it falling on its neighbour: round robin is asked again until it names one
+    /// of the [`Failover::candidates`], ip hash names the one of them that comes next
+    /// for `src`, the same one every time, which keeps a client on one peer.
     pub(crate) fn balanced_peer(&self, conn_opts: &ConnectOpts, src: &IpAddr, snap: Snapshot) -> Option<usize> {
         #[cfg(feature = "balance")]
         if self.balanced {
@@ -281,25 +358,21 @@ impl Failover {
                 conn_opts.balancer.next(ctx).map(|t| t.0 as usize % n)
             };
             let want = ask(src)?;
-            if snap.is_up(want) || !snap.any_up() {
+            if snap.is_open(want) || !snap.any_up() {
                 return Some(want);
             }
+            let among = self.candidates(snap);
             if let realm_lb::Balancer::IpHash(iphash) = &conn_opts.balancer {
-                let among = |ok: &dyn Fn(usize) -> bool| {
-                    let next = iphash.next_among(src, |i| i < n && ok(i));
-                    next.map(|t| t.0 as usize)
-                };
-                // ready peers first, then, as `pick_among` does, those merely alive
-                let next = among(&|i| snap.is_ready(i)).or_else(|| among(&|i| snap.is_up(i)));
-                return Some(next.unwrap_or(want));
+                let next = iphash.next_among(src, |i| i < n && among >> i & 1 == 1);
+                return Some(next.map_or(want, |t| t.0 as usize));
             }
             for _ in 0..TRIES {
                 match ask(src) {
-                    Some(i) if snap.is_ready(i) => return Some(i),
+                    Some(i) if among >> i & 1 == 1 => return Some(i),
                     _ => {}
                 }
             }
-            return Some(pick_among(n, snap, want));
+            return Some(pick_among(n, among, want));
         }
         let _ = (conn_opts, src, snap);
         None
@@ -325,17 +398,15 @@ impl Failover {
 }
 
 #[cfg(feature = "balance")]
-fn pick_among(n: usize, snap: Snapshot, want: usize) -> usize {
-    let want = want % n;
-    if snap.is_up(want) {
-        return want;
-    }
-    let after = |k: usize| (want + k) % n;
-    (1..n)
-        .map(after)
-        .find(|&i| snap.is_ready(i))
-        .or_else(|| (1..n).map(after).find(|&i| snap.is_up(i)))
-        .unwrap_or(want)
+fn weighted(balancer: &realm_lb::Balancer) -> u8 {
+    (0..MAX_PEERS).fold(0, |x, i| x | (balancer.has_weight(i) as u8) << i)
+}
+
+/// The first peer of the bitmap `among` from `want` on, wrapping around.
+#[cfg(feature = "balance")]
+fn pick_among(n: usize, among: u8, want: usize) -> usize {
+    let mut ring = (0..n).map(|k| (want + k) % n);
+    ring.find(|i| among >> i & 1 == 1).unwrap_or(want % n)
 }
 
 /// Collect `[raddr, extra_raddrs..]` as socket addresses.
@@ -350,6 +421,72 @@ pub fn literal_peers(raddr: &RemoteAddr, extra_raddrs: &[RemoteAddr]) -> Vec<Soc
             RemoteAddr::DomainName(..) => panic!("[failover]peer {} must be an ip:port literal", r),
         })
         .collect()
+}
+
+/// The avoid list of one endpoint and protocol.
+struct AvoidList {
+    path: PathBuf,
+    peers: Box<[SocketAddr]>,
+    /// Number of the last list read.
+    number: Option<u64>,
+    mask: u8,
+    /// When the list expires, `None` while there is no valid one.
+    until: Option<Instant>,
+}
+
+impl AvoidList {
+    fn new(path: PathBuf, peers: Box<[SocketAddr]>) -> Self {
+        Self {
+            path,
+            peers,
+            number: None,
+            mask: 0,
+            until: None,
+        }
+    }
+
+    /// Read the file and return the peers to avoid, as a bitmap. A list lasts for
+    /// [`AVOID_TTL`] after its number changed. A file that is missing or broken
+    /// changes nothing until then.
+    fn poll(&mut self, now: Instant) -> u8 {
+        let text = std::fs::read_to_string(&self.path).ok();
+        if let Some((number, mask)) = text.and_then(|x| parse_avoid(&x, &self.peers)) {
+            if self.number != Some(number) {
+                // the first list may be left over from before a restart
+                let first = self.number.is_none();
+                let age = if first { self.file_age() } else { Duration::ZERO };
+                self.number = Some(number);
+                self.mask = mask;
+                self.until = Some(now + AVOID_TTL.saturating_sub(age));
+            }
+        }
+        if self.until.is_some_and(|t| now >= t) {
+            self.until = None;
+            self.mask = 0;
+        }
+        self.mask
+    }
+
+    /// Zero if the file was written in the future.
+    fn file_age(&self) -> Duration {
+        let written = std::fs::metadata(&self.path).and_then(|x| x.modified());
+        written.ok().and_then(|t| t.elapsed().ok()).unwrap_or_default()
+    }
+}
+
+/// `v1 <number>`, then one `ip:port` per line: the number, and which of `peers` are
+/// named as a bitmap. Other addresses are fine, one file can serve many endpoints.
+fn parse_avoid(text: &str, peers: &[SocketAddr]) -> Option<(u64, u8)> {
+    let mut lines = text.lines();
+    let number = lines.next()?.strip_prefix("v1 ")?.parse().ok()?;
+    let mut mask = 0;
+    for line in lines {
+        let addr: SocketAddr = line.parse().ok()?;
+        if let Some(i) = peers.iter().position(|p| *p == addr) {
+            mask |= 1 << i;
+        }
+    }
+    Some((number, mask))
 }
 
 /// Result of one probe.
@@ -376,6 +513,8 @@ struct Health {
 #[derive(Debug, Clone)]
 pub(crate) struct Fsm {
     peers: Vec<Health>,
+    /// Avoided peers, as a bitmap.
+    avoid: u8,
     active: usize,
     switched_at: Option<Instant>,
     mask: u8,
@@ -397,6 +536,7 @@ impl Fsm {
                 };
                 n
             ],
+            avoid: 0,
             active: 0,
             switched_at: None,
             mask: (u16::MAX >> (16 - window as u32)) as u8,
@@ -404,6 +544,15 @@ impl Fsm {
             rise: opts.rise.max(1),
             hold: opts.hold,
         }
+    }
+
+    fn set_avoid(&mut self, mask: u8) {
+        self.avoid = mask;
+    }
+
+    /// Begin with the first peer that is not avoided. This is not a switch.
+    fn start_clean(&mut self) {
+        self.active = (0..self.peers.len()).find(|&i| self.avoid >> i & 1 == 0).unwrap_or(0);
     }
 
     pub(crate) fn update(&mut self, results: &[Probe], now: Instant) {
@@ -439,18 +588,20 @@ impl Fsm {
     }
 
     fn select(&mut self, now: Instant) {
-        let cur = self.active;
-        let Some(best) = (0..self.peers.len()).find(|&i| self.ready(i)) else {
-            // nothing usable: keep the current choice
-            return;
-        };
-        let switch = if !self.peers[cur].up {
-            best != cur
+        let (n, cur, snap) = (self.peers.len(), self.active, self.snapshot());
+        let best = (0..n).find(|&i| self.ready(i) && snap.is_open(i));
+        let next = if snap.is_up(cur) {
+            // stay, unless there is a peer of higher priority or `cur` is avoided. A clean
+            // peer that missed one probe leaves `best` empty: nobody goes to an avoided one
+            let rested = self.switched_at.is_none_or(|t| now.duration_since(t) >= self.hold);
+            best.filter(|&i| rested && (i < cur || !snap.is_open(cur)))
         } else {
-            best < cur && self.switched_at.is_none_or(|t| now.duration_since(t) >= self.hold)
+            // an avoided peer is better than one that is down
+            best.or_else(|| (0..n).find(|&i| self.ready(i)))
         };
-        if switch {
-            self.active = best;
+        // nothing usable: keep the current choice
+        if let Some(next) = next.filter(|&i| i != cur) {
+            self.active = next;
             self.switched_at = Some(now);
         }
     }
@@ -461,7 +612,7 @@ impl Fsm {
             up |= (self.peers[i].up as u8) << i;
             ready |= (self.ready(i) as u8) << i;
         }
-        Snapshot::pack(self.active, up, ready)
+        Snapshot::pack(self.active, up, ready).with_avoided(self.avoid)
     }
 }
 
@@ -474,6 +625,23 @@ struct Monitor {
     conn_opts: ConnectOpts,
     state: Arc<AtomicU32>,
     balanced: bool,
+    avoid: Option<AvoidList>,
+}
+
+/// Log the peers that went up or down, on or off the avoid list.
+fn log_changes(proto: Proto, label: &str, peers: &[SocketAddr], before: Snapshot, after: Snapshot) {
+    let log = |i: usize, state: &str| {
+        log::warn!("[failover][{}]{} peer#{} {} is {}", proto, label, i, peers[i], state);
+    };
+    for i in 0..peers.len() {
+        let (up, avoided) = (after.is_up(i), after.is_avoided(i));
+        if before.is_up(i) != up {
+            log(i, if up { "up" } else { "down" });
+        }
+        if before.is_avoided(i) != avoided {
+            log(i, if avoided { "avoided" } else { "no longer avoided" });
+        }
+    }
 }
 
 async fn monitor(m: Monitor, mut fsm: Fsm) {
@@ -486,6 +654,7 @@ async fn monitor(m: Monitor, mut fsm: Fsm) {
         conn_opts,
         state,
         balanced,
+        mut avoid,
     } = m;
 
     let mut tick = interval(opts.interval);
@@ -497,17 +666,20 @@ async fn monitor(m: Monitor, mut fsm: Fsm) {
         let results = join_all(targets.iter().map(|t| probe(proto, *t, &opts, &conn_opts))).await;
         log::debug!("[failover][{}]{} probe: {:?}", proto, label, results);
 
+        let now = Instant::now();
         let before = fsm.snapshot();
-        fsm.update(&results, Instant::now());
+        if let Some(list) = &mut avoid {
+            let valid = list.until.is_some();
+            fsm.set_avoid(list.poll(now));
+            if valid && list.until.is_none() {
+                log::warn!("[failover][{}]{} avoid list expired", proto, label);
+            }
+        }
+        fsm.update(&results, now);
         let after = fsm.snapshot();
 
         if before != after {
-            for (i, peer) in peers.iter().enumerate() {
-                if before.is_up(i) != after.is_up(i) {
-                    let state = if after.is_up(i) { "up" } else { "down" };
-                    log::warn!("[failover][{}]{} peer#{} {} is {}", proto, label, i, peer, state);
-                }
-            }
+            log_changes(proto, &label, &peers, before, after);
             // balanced peers have no active one to switch
             if !balanced && before.active() != after.active() {
                 let (from, to) = (before.active(), after.active());
@@ -762,7 +934,7 @@ mod tests {
     }
 
     /// Feed rounds of `[primary, backup]` results, one second apart.
-    fn run(fsm: &mut Fsm, t: &mut Instant, rounds: &[[Probe; 2]]) {
+    fn run<const N: usize>(fsm: &mut Fsm, t: &mut Instant, rounds: &[[Probe; N]]) {
         for r in rounds {
             *t += Duration::from_secs(1);
             fsm.update(r, *t);
@@ -902,22 +1074,23 @@ mod tests {
     #[cfg(feature = "balance")]
     #[test]
     fn balanced_pick() {
-        let snap = |up: u8, ready: u8| Snapshot::pack(0, up, ready);
-        // the wanted peer while it is alive, even right after one failed probe
-        assert_eq!(pick_among(3, snap(0b111, 0b111), 1), 1);
-        assert_eq!(pick_among(3, snap(0b111, 0b101), 1), 1);
-        // down: the next ready peer after it, wrapping around
-        assert_eq!(pick_among(3, snap(0b101, 0b101), 1), 2);
-        assert_eq!(pick_among(3, snap(0b011, 0b011), 2), 0);
-        assert_eq!(pick_among(3, snap(0b100, 0b100), 0), 2);
-        // a ready peer wins over one that is only alive
-        assert_eq!(pick_among(3, snap(0b110, 0b100), 0), 2);
-        // nothing ready: at least an alive one
-        assert_eq!(pick_among(3, snap(0b100, 0b000), 0), 2);
-        // nothing alive: keep the wanted one
-        assert_eq!(pick_among(3, snap(0b000, 0b000), 1), 1);
+        // the wanted peer if it is one of them, else the next one, wrapping around
+        assert_eq!(pick_among(3, 0b111, 1), 1);
+        assert_eq!(pick_among(3, 0b101, 1), 2);
+        assert_eq!(pick_among(3, 0b011, 2), 0);
+        assert_eq!(pick_among(3, 0b100, 0), 2);
+        // none: keep the wanted one
+        assert_eq!(pick_among(3, 0b000, 1), 1);
         // a weight list longer than the peers cannot index out of range
-        assert_eq!(pick_among(2, snap(0b11, 0b11), 5), 1);
+        assert_eq!(pick_among(2, 0b11, 5), 1);
+
+        let fo = four_peers(true);
+        let among = |up: u8, ready: u8| fo.candidates(Snapshot::pack(0, up, ready));
+        // a ready peer wins over one that is only alive
+        assert_eq!(among(0b110, 0b100), 0b100);
+        // nothing ready: at least an alive one
+        assert_eq!(among(0b100, 0b000), 0b100);
+        assert_eq!(among(0b000, 0b000), 0b000);
     }
 
     fn four_peers(balanced: bool) -> Failover {
@@ -927,6 +1100,8 @@ mod tests {
             state: Arc::new(AtomicU32::new(0)),
             #[cfg(feature = "balance")]
             balanced,
+            #[cfg(feature = "balance")]
+            weighted: u8::MAX,
         }
     }
 
@@ -940,6 +1115,10 @@ mod tests {
         assert_eq!(fo.retry_peer(snap(0b1001), &[3], false), Some(0));
         assert_eq!(fo.retry_peer(snap(0b1001), &[0], false), Some(3));
         assert_eq!(fo.retry_peer(snap(0b0001), &[0], false), None);
+        // an avoided one last
+        let avoid = snap(0b0111).with_avoided(0b0010);
+        assert_eq!(fo.retry_peer(avoid, &[0], false), Some(2));
+        assert_eq!(fo.retry_peer(avoid, &[0, 2], false), Some(1));
         // balanced: around the ring from the last one tried
         assert_eq!(fo.retry_peer(snap(0b1111), &[2], true), Some(3));
         assert_eq!(fo.retry_peer(snap(0b1111), &[2, 3], true), Some(0));
@@ -1034,12 +1213,361 @@ mod tests {
         assert!(n[0] == 0 && n[1] > 0 && n[2] > 0 && n[3] == 0);
     }
 
+    /// `Failover` over one peer per weight, and the options that carry its balancer.
+    #[cfg(feature = "balance")]
+    fn weighted_peers(strategy: realm_lb::Strategy, weights: &[u8]) -> (Failover, ConnectOpts) {
+        let opts = ConnectOpts {
+            balancer: realm_lb::Balancer::new(strategy, weights),
+            ..Default::default()
+        };
+        let fo = Failover {
+            peers: (1..=weights.len() as u16)
+                .map(|p| SocketAddr::from(([127, 0, 0, 1], p)))
+                .collect(),
+            state: Arc::new(AtomicU32::new(0)),
+            balanced: true,
+            weighted: weighted(&opts.balancer),
+        };
+        (fo, opts)
+    }
+
+    /// Sessions per peer over `clients` different clients.
+    #[cfg(feature = "balance")]
+    fn spread<const N: usize>(fo: &Failover, opts: &ConnectOpts, snap: Snapshot, clients: u32) -> [usize; N] {
+        let mut n = [0; N];
+        for i in 0..clients {
+            let src = std::net::Ipv4Addr::from(0x7f00_0000 + i * 7919).into();
+            n[fo.balanced_peer(opts, &src, snap).unwrap()] += 1;
+        }
+        n
+    }
+
+    /// Two peers share the load and a third one, of weight 0, takes over only while
+    /// both are down: fall 2 of 3, rise 16.
+    #[cfg(feature = "balance")]
+    #[test]
+    fn weight_zero_peer_is_standby_only() {
+        const NORMAL: [usize; 3] = [2000, 1000, 0];
+
+        let (fo, opts) = weighted_peers(realm_lb::Strategy::RoundRobin, &[2, 1, 0]);
+        let new = |snap: Snapshot| spread::<3>(&fo, &opts, snap, 3000);
+        // where an existing udp association on peer 0, 1, 2 goes
+        let assoc = |snap: Snapshot| -> [usize; 3] {
+            let src = IpAddr::from([127, 0, 0, 1]);
+            std::array::from_fn(|cur| {
+                Failover::repick_balanced(snap, cur, fo.balanced_peer(&opts, &src, snap).unwrap())
+            })
+        };
+        let mut fsm = Fsm::new(
+            3,
+            &FailoverOpts {
+                fall: 2,
+                window: 3,
+                rise: 16,
+                ..Default::default()
+            },
+        );
+        let mut t = Instant::now();
+        let mut rounds = |round: [Probe; 3], times: usize| {
+            for _ in 0..times {
+                t += Duration::from_secs(1);
+                fsm.update(&round, t);
+            }
+            fsm.snapshot()
+        };
+
+        // before the first probe round, and all healthy
+        assert_eq!(new(rounds([O, O, O], 0)), NORMAL);
+        let s = rounds([O, O, O], 3);
+        assert_eq!(new(s), NORMAL);
+        assert_eq!(assoc(s), [0, 1, 2]);
+
+        // one failed probe keeps the share of peer 0, the second takes it down
+        assert_eq!(new(rounds([F, O, O], 1)), NORMAL);
+        let s = rounds([F, O, O], 1);
+        assert!(!s.is_up(0) && s.is_up(1) && s.is_up(2));
+        assert_eq!(new(s), [0, 3000, 0]);
+        assert_eq!(assoc(s), [1, 1, 2]);
+
+        // peer 1 fails one probe as well: still alive, so still ahead of peer 2
+        let s = rounds([F, F, O], 1);
+        assert!(!s.is_up(0) && s.is_up(1) && !s.is_ready(1) && s.is_ready(2));
+        assert_eq!(new(s), [0, 3000, 0]);
+
+        // both down: peer 2 takes every new session and every association
+        let s = rounds([F, F, O], 1);
+        assert!(!s.is_up(0) && !s.is_up(1) && s.is_up(2));
+        assert_eq!(new(s), [0, 0, 3000]);
+        assert_eq!(assoc(s), [2, 2, 2]);
+
+        // both answer again: up after `rise`, an association on peer 2 stays there
+        assert_eq!(new(rounds([O, O, O], 15)), [0, 0, 3000]);
+        let s = rounds([O, O, O], 1);
+        assert_eq!(new(s), NORMAL);
+        assert_eq!(assoc(s), [0, 1, 2]);
+
+        // peer 1 down alone, then peer 0 fails one probe
+        let s = rounds([O, F, O], 2);
+        assert_eq!(new(s), [3000, 0, 0]);
+        assert_eq!(assoc(s), [0, 0, 2]);
+        let s = rounds([F, F, O], 1);
+        assert!(s.is_up(0) && !s.is_ready(0) && !s.is_up(1));
+        assert_eq!(new(s), [3000, 0, 0]);
+        assert_eq!(new(rounds([O, O, O], 16)), NORMAL);
+
+        // all down: the balancer's own choice, nothing moves
+        let s = rounds([F, F, F], 2);
+        assert!(!s.any_up());
+        assert_eq!(new(s), NORMAL);
+        assert_eq!(assoc(s), [0, 1, 2]);
+    }
+
+    /// A peer with a weight that is alive but failed its latest probe comes before a
+    /// ready one of weight 0.
+    #[cfg(feature = "balance")]
+    #[test]
+    fn weighted_with_one_failed_probe_beats_weightless() {
+        for strategy in [realm_lb::Strategy::RoundRobin, realm_lb::Strategy::IpHash] {
+            let (fo, opts) = weighted_peers(strategy, &[5, 1, 0]);
+            let new = |up, ready| spread::<3>(&fo, &opts, Snapshot::pack(0, up, ready), 600);
+            assert_eq!(new(0b110, 0b100), [0, 600, 0], "{}", strategy);
+            assert_eq!(new(0b101, 0b100), [600, 0, 0], "{}", strategy);
+            assert_eq!(new(0b100, 0b100), [0, 0, 600], "{}", strategy);
+            assert_eq!(new(0b100, 0b000), [0, 0, 600], "{}", strategy);
+        }
+    }
+
+    #[cfg(feature = "balance")]
+    #[test]
+    fn retry_prefers_weighted_then_clean() {
+        let (fo, _) = weighted_peers(realm_lb::Strategy::RoundRobin, &[5, 1, 0]);
+        let all = Snapshot::pack(0, 0b111, 0b111);
+        // not the next one around the ring, which has no weight
+        assert_eq!(fo.retry_peer(all, &[1], true), Some(0));
+        assert_eq!(fo.retry_peer(all, &[1, 0], true), Some(2));
+        assert_eq!(fo.retry_peer(all, &[0], true), Some(1));
+        // a retry only goes to a ready peer, of weight 0 if there is no other
+        assert_eq!(fo.retry_peer(Snapshot::pack(0, 0b111, 0b110), &[1], true), Some(2));
+        assert_eq!(fo.retry_peer(Snapshot::pack(0, 0b100, 0b100), &[2], true), None);
+        // avoided: after the others, whatever its weight
+        let avoid = all.with_avoided(0b001);
+        assert_eq!(fo.retry_peer(avoid, &[1], true), Some(2));
+        assert_eq!(fo.retry_peer(avoid, &[1, 2], true), Some(0));
+        assert_eq!(fo.retry_peer(all.with_avoided(0b111), &[1], true), Some(0));
+    }
+
+    #[cfg(feature = "balance")]
+    #[test]
+    fn balanced_skips_avoided() {
+        use realm_lb::Strategy;
+
+        let all = Snapshot::pack(0, 0b111, 0b111);
+        let (fo, opts) = weighted_peers(Strategy::RoundRobin, &[5, 1, 0]);
+        let new = |avoid| spread::<3>(&fo, &opts, all.with_avoided(avoid), 6000);
+        assert_eq!(new(0b000), [5000, 1000, 0]);
+        assert_eq!(new(0b001), [0, 6000, 0]);
+        assert_eq!(new(0b011), [0, 0, 6000]);
+        // nothing else left: as if none was avoided
+        assert_eq!(new(0b111), [5000, 1000, 0]);
+
+        // ip hash: only the clients of the avoided peer move
+        let (fo, opts) = weighted_peers(Strategy::IpHash, &[1, 1, 1]);
+        for i in 0..300u32 {
+            let src = std::net::Ipv4Addr::from(0x7f00_0000 + i * 7919).into();
+            let on = |avoid| fo.balanced_peer(&opts, &src, all.with_avoided(avoid)).unwrap();
+            assert_ne!(on(0b001), 0);
+            assert!(on(0b000) == 0 || on(0b001) == on(0b000));
+        }
+    }
+
+    /// An avoid list in a file of its own, removed at the end of the test.
+    struct ListFile(PathBuf);
+
+    impl ListFile {
+        fn new(name: &str) -> Self {
+            Self(std::env::temp_dir().join(format!("realm-avoid-{}-{}", std::process::id(), name)))
+        }
+
+        /// Replace the list by one that was written at `written`.
+        fn write(&self, text: &str, written: SystemTime) {
+            std::fs::write(&self.0, text).unwrap();
+            let file = std::fs::File::options().write(true).open(&self.0).unwrap();
+            file.set_modified(written).unwrap();
+        }
+
+        fn write_aged(&self, text: &str, secs: u64) {
+            self.write(text, SystemTime::now() - Duration::from_secs(secs));
+        }
+
+        fn list(&self) -> AvoidList {
+            AvoidList::new(self.0.clone(), two_peers().into())
+        }
+    }
+
+    impl Drop for ListFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn two_peers() -> Vec<SocketAddr> {
+        vec!["192.0.2.1:80".parse().unwrap(), "192.0.2.2:80".parse().unwrap()]
+    }
+
+    #[test]
+    fn parse_avoid_accepts_and_rejects() {
+        let parse = |text| parse_avoid(text, &two_peers());
+        assert_eq!(parse("v1 7\n192.0.2.1:80\n"), Some((7, 0b01)));
+        assert_eq!(parse("v1 7\n192.0.2.2:80\n192.0.2.1:80"), Some((7, 0b11)));
+        assert_eq!(parse("v1 7\n"), Some((7, 0)));
+        // not a peer of this endpoint: another port, another host
+        assert_eq!(
+            parse("v1 7\n192.0.2.1:81\n198.51.100.1:80\n192.0.2.2:80\n"),
+            Some((7, 0b10))
+        );
+        for text in ["", "v2 7", "v1 x", "v1 7\nabc", "192.0.2.1:80\n"] {
+            assert_eq!(parse(text), None, "{:?}", text);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn list_expires_after_60_s_without_new_number() {
+        use tokio::time::advance;
+        let secs = Duration::from_secs;
+
+        let file = ListFile::new("expires");
+        let mut list = file.list();
+        // no file yet
+        assert_eq!(list.poll(Instant::now()), 0);
+
+        file.write_aged("v1 7\n192.0.2.1:80\n", 0);
+        assert_eq!(list.poll(Instant::now()), 0b01);
+        advance(secs(59)).await;
+        assert_eq!(list.poll(Instant::now()), 0b01);
+        advance(secs(2)).await;
+        assert_eq!(list.poll(Instant::now()), 0);
+
+        // a smaller number is a new one as well, its age does not matter any more
+        file.write_aged("v1 3\n192.0.2.2:80\n", 90);
+        assert_eq!(list.poll(Instant::now()), 0b10);
+        // neither a broken file nor a missing one ends the list early
+        advance(secs(30)).await;
+        file.write_aged("v1 4\n192.0", 0);
+        assert_eq!(list.poll(Instant::now()), 0b10);
+        std::fs::remove_file(&file.0).unwrap();
+        assert_eq!(list.poll(Instant::now()), 0b10);
+        advance(secs(31)).await;
+        assert_eq!(list.poll(Instant::now()), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn old_file_is_ignored_at_start() {
+        let secs = Duration::from_secs;
+
+        let file = ListFile::new("old");
+        file.write_aged("v1 7\n192.0.2.1:80\n", 90);
+        let mut list = file.list();
+        assert_eq!(list.poll(Instant::now()), 0);
+        assert_eq!(list.poll(Instant::now()), 0);
+        file.write_aged("v1 8\n192.0.2.1:80\n", 0);
+        assert_eq!(list.poll(Instant::now()), 0b01);
+
+        // 20 seconds old: 40 seconds left
+        file.write_aged("v1 7\n192.0.2.1:80\n", 20);
+        let mut list = file.list();
+        let start = Instant::now();
+        assert_eq!(list.poll(start), 0b01);
+        assert_eq!(list.poll(start + secs(38)), 0b01);
+        assert_eq!(list.poll(start + secs(41)), 0);
+
+        // a time in the future counts as now
+        file.write("v1 7\n192.0.2.1:80\n", SystemTime::now() + secs(3600));
+        let mut list = file.list();
+        assert_eq!(list.poll(start), 0b01);
+        assert_eq!(list.poll(start + secs(61)), 0);
+    }
+
+    /// A restart while the primary is avoided: the first session goes to the backup,
+    /// before any probe has answered.
+    #[tokio::test]
+    async fn fresh_file_is_used_before_first_probe() {
+        let file = ListFile::new("fresh");
+        file.write_aged("v1 7\n192.0.2.1:80\n", 20);
+        // targets that never answer
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        for (proto, silent) in [
+            (Proto::Tcp, tcp.local_addr().unwrap()),
+            (Proto::Udp, udp.local_addr().unwrap()),
+        ] {
+            let opts = FailoverOpts {
+                probe: vec![silent; 2],
+                tcp_expect: b"OK".to_vec(),
+                avoid_file: Some(file.0.clone()),
+                ..Default::default()
+            };
+            let start = |conn_opts: &ConnectOpts| Failover::start(proto, "test".into(), two_peers(), &opts, conn_opts);
+
+            let s = start(&ConnectOpts::default()).snapshot();
+            assert_eq!(s.active(), 1);
+            assert!(s.is_up(0) && s.is_avoided(0) && !s.is_avoided(1));
+
+            #[cfg(feature = "balance")]
+            {
+                let (_, conn_opts) = weighted_peers(realm_lb::Strategy::RoundRobin, &[1, 1]);
+                let fo = start(&conn_opts);
+                assert_eq!(spread(&fo, &conn_opts, fo.snapshot(), 100), [0, 100]);
+            }
+        }
+    }
+
+    /// Probe results and the active peer stay the same, only the list changes: the next
+    /// round publishes it.
+    #[cfg(feature = "balance")]
+    #[tokio::test]
+    async fn avoid_change_alone_is_published() {
+        async fn wait_for(fo: &Failover, ok: fn(Snapshot) -> bool) -> Snapshot {
+            let poll = async {
+                while !ok(fo.snapshot()) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                fo.snapshot()
+            };
+            tokio::time::timeout(Duration::from_secs(5), poll).await.unwrap()
+        }
+
+        let file = ListFile::new("published");
+        // a completed handshake is enough for the probes
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let opts = FailoverOpts {
+            probe: vec![listener.local_addr().unwrap(); 2],
+            interval: Duration::from_millis(50),
+            avoid_file: Some(file.0.clone()),
+            ..Default::default()
+        };
+        let (_, conn_opts) = weighted_peers(realm_lb::Strategy::RoundRobin, &[1, 1]);
+        let fo = Failover::start(Proto::Tcp, "test".into(), two_peers(), &opts, &conn_opts);
+
+        let before = wait_for(&fo, |s| s.is_ready(0) && s.is_ready(1)).await;
+        file.write_aged("v1 7\n192.0.2.2:80\n", 0);
+        assert_eq!(wait_for(&fo, |s| s.is_avoided(1)).await, before.with_avoided(0b10));
+    }
+
     #[test]
     fn snapshot_layout() {
         let s = Snapshot::pack(5, 0b1010_0001, 0b0000_0001);
         assert_eq!(s.active(), 5);
         assert!(s.is_up(0) && !s.is_up(1) && s.is_up(5) && s.is_up(7));
         assert!(s.is_ready(0) && !s.is_ready(5));
+        assert!((0..8).all(|i| !s.is_avoided(i) && s.is_open(i) == s.is_up(i)));
+
+        let avoid = s.with_avoided(0b1000_0011);
+        assert_eq!((avoid.active(), avoid.is_up(7), avoid.is_ready(0)), (5, true, true));
+        assert!(avoid.is_avoided(0) && avoid.is_avoided(1) && !avoid.is_avoided(5) && avoid.is_avoided(7));
+        assert!(!avoid.is_open(0) && !avoid.is_open(1) && avoid.is_open(5) && !avoid.is_open(7));
+        // every peer that is alive is avoided: none of them is
+        let avoid = s.with_avoided(0b1010_0001);
+        assert!((0..8).all(|i| avoid.is_open(i) == s.is_up(i)));
     }
 
     #[test]
@@ -1174,6 +1702,100 @@ mod tests {
         assert_eq!(fsm.snapshot().active(), 1);
     }
 
+    #[test]
+    fn avoided_primary_moves_to_clean_spare() {
+        let mut fsm = Fsm::new(2, &opts());
+        let mut t = Instant::now();
+        // no switch so far: nothing to wait for
+        run(&mut fsm, &mut t, &[[O, O]]);
+        fsm.set_avoid(0b01);
+        run(&mut fsm, &mut t, &[[O, O]]);
+        let s = fsm.snapshot();
+        assert_eq!(s.active(), 1);
+        assert!(s.is_avoided(0) && s.is_up(0));
+
+        // off the list: back after hold (30s)
+        fsm.set_avoid(0);
+        run(&mut fsm, &mut t, &[[O, O]; 29]);
+        assert_eq!(fsm.snapshot().active(), 1);
+        run(&mut fsm, &mut t, &[[O, O]]);
+        assert_eq!(fsm.snapshot().active(), 0);
+
+        // on it again right after that switch: hold counts here as well
+        fsm.set_avoid(0b01);
+        run(&mut fsm, &mut t, &[[O, O]; 29]);
+        assert_eq!(fsm.snapshot().active(), 0);
+        run(&mut fsm, &mut t, &[[O, O]]);
+        assert_eq!(fsm.snapshot().active(), 1);
+    }
+
+    #[test]
+    fn spare_down_uses_avoided_at_once() {
+        let mut fsm = Fsm::new(2, &opts());
+        let mut t = Instant::now();
+        fsm.set_avoid(0b01);
+        run(&mut fsm, &mut t, &[[O, O], [O, F], [O, F]]);
+        assert_eq!(fsm.snapshot().active(), 1);
+        run(&mut fsm, &mut t, &[[O, F]]);
+        assert!(!fsm.snapshot().is_up(1));
+        assert_eq!(fsm.snapshot().active(), 0);
+    }
+
+    #[test]
+    fn one_failed_probe_of_spare_does_not_return() {
+        let mut fsm = Fsm::new(2, &opts());
+        let mut t = Instant::now();
+        fsm.set_avoid(0b01);
+        run(&mut fsm, &mut t, &[[O, O]; 40]);
+        assert_eq!(fsm.snapshot().active(), 1);
+        run(&mut fsm, &mut t, &[[O, F]]);
+        let s = fsm.snapshot();
+        assert!(s.is_up(1) && !s.is_ready(1) && s.is_ready(0));
+        assert_eq!(s.active(), 1);
+    }
+
+    /// The only clean peer misses one probe while an avoided one is active: wait for it,
+    /// do not go to the other avoided one and then wait for `hold` there.
+    #[test]
+    fn one_failed_probe_of_the_clean_peer_does_not_swap_avoided_ones() {
+        let mut fsm = Fsm::new(3, &opts());
+        let mut t = Instant::now();
+        fsm.set_avoid(0b001);
+        run(&mut fsm, &mut t, &[[O, O, O]; 40]);
+        assert_eq!(fsm.snapshot().active(), 1);
+        fsm.set_avoid(0b011);
+        run(&mut fsm, &mut t, &[[O, O, F]]);
+        assert_eq!(fsm.snapshot().active(), 1);
+        run(&mut fsm, &mut t, &[[O, O, O]]);
+        assert_eq!(fsm.snapshot().active(), 2);
+    }
+
+    #[test]
+    fn all_avoided_behaves_like_none_avoided() {
+        let opts = FailoverOpts {
+            rise: 2,
+            hold: Duration::from_secs(5),
+            ..opts()
+        };
+        let (mut none, mut all) = (Fsm::new(3, &opts), Fsm::new(3, &opts));
+        all.set_avoid(0b111);
+        let mut t = Instant::now();
+        let mut seen = [0usize; 3];
+        let mut x = 1u32;
+        for _ in 0..5000 {
+            t += Duration::from_secs(1);
+            let round: [Probe; 3] = std::array::from_fn(|_| {
+                x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                [F, O, O, O][(x >> 30) as usize]
+            });
+            none.update(&round, t);
+            all.update(&round, t);
+            assert_eq!(none.snapshot().active(), all.snapshot().active());
+            seen[all.snapshot().active()] += 1;
+        }
+        assert!(seen.iter().all(|&n| n > 100), "{:?}", seen);
+    }
+
     fn probe_opts(timeout: u64) -> FailoverOpts {
         FailoverOpts {
             tcp_send: b"ping".to_vec(),
@@ -1252,6 +1874,8 @@ mod tests {
             state: Arc::new(AtomicU32::new(0)),
             #[cfg(feature = "balance")]
             balanced: false,
+            #[cfg(feature = "balance")]
+            weighted: u8::MAX,
         };
         let both_up = Snapshot::pack(0, 0b11, 0b11);
         let primary_down = Snapshot::pack(1, 0b10, 0b10);

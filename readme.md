@@ -18,6 +18,7 @@ What it adds:
 - [failover](#endpointfailover-table): health checked primary and backups, for TCP and UDP.
 - [failover with balance](#failover-with-balance): load balancing that leaves dead peers out, and balances UDP as well.
 - [udp_probe = "quic"](#endpointfailover-table): probe a QUIC service (Hysteria 2, TUIC) on its own port.
+- [avoid_file](#avoid_file): let another program steer new sessions away from a peer that is alive but not good.
 - [udp_no_fragment](#networkudp_no_fragment-bool): do not fragment the datagrams of QUIC based services.
 - [iphash](#endpointbalance-string) that follows the weights.
 - Fixes to what upstream does: UDP datagrams above 1500 bytes are relayed whole instead of cut off, UDP replies no longer reach the wrong client when many associations are open, the listener survives running out of file descriptors, `--tcp-keepalive-probe` is read.
@@ -456,6 +457,7 @@ A key in the `failover` table that is not one of these is an error at startup, s
 | fall / window | 3 / 5 | failures within the last rounds to mark a peer down (window <= 8) |
 | rise | 5 | consecutive successes to mark a peer up again |
 | hold | 30 | seconds before failing back, at most 86400 |
+| avoid_file | none | path of a list of peers that new sessions should avoid, see [below](#avoid_file) |
 
 With the defaults, a silently failing primary is detected in about 7.5-10.5s. Keep `tcp_timeout` at 3-5s on failover endpoints.
 
@@ -468,6 +470,9 @@ The log is the only place a failover shows, and it is off by default. Set [log.l
 [failover][tcp]0.0.0.0:5000 switch peer#0 10.0.0.4:3000 => peer#1 10.0.0.5:3000
 [failover][tcp]0.0.0.0:5000 peer#0 10.0.0.4:3000 is up
 [tcp]connect to peer#0 10.0.0.4:3000: connect timeout, retry peer#1 10.0.0.5:3000
+[failover][tcp]0.0.0.0:5000 peer#0 10.0.0.4:3000 is avoided
+[failover][tcp]0.0.0.0:5000 peer#0 10.0.0.4:3000 is no longer avoided
+[failover][tcp]0.0.0.0:5000 avoid list expired
 ```
 
 - TCP and UDP are probed and reported separately (`[tcp]`, `[udp]`), and `peer#0` is `remote`. With `balance` there is no `switch` line, only `is down` and `is up`.
@@ -497,12 +502,36 @@ tcp_send = "GET / HTTP/1.0\r\n\r\n"
 tcp_expect = "HTTP/1.1 204"
 ```
 
+##### avoid_file
+
+The probes only tell whether a peer is alive. With `avoid_file`, another program can add that a peer is alive, but that new sessions had better not use it, for example because its path loses packets. The file is plain text, `v1 <number>` and then one `ip:port` per line:
+
+```
+v1 1735500000
+192.0.2.1:3000
+```
+
+- The addresses are those of `remote` and `extra_remotes`, not of `probe`. Others are ignored, so one file can serve several endpoints. A list without addresses avoids nobody.
+- The number is any unsigned 64-bit integer. Change it every time the list is written, even if the addresses stay the same: when it has not changed for 60 seconds, the list is dropped, as if there was none. Only a change counts, not whether the number grew.
+- The file is read in every probe round, and once at startup before the first connection. A list that was written more than 60 seconds before the start is ignored.
+- If the file is missing or malformed, the last list stays until its 60 seconds are over. Write a temporary file and rename it, so that no half-written list is read.
+
+What a list does:
+
+- New sessions use the peers that are alive and not on the list, by priority or by weight as usual. If all peers that are alive are on it, the list has no effect.
+- Established TCP connections and UDP associations stay where they are.
+- Without `balance`, moving away from an avoided peer waits for `hold` after the last switch, and so does going back after it left the list. If the current peer is down, another ready one is used at once, an avoided one if there is no other.
+- A failed dial is retried on the avoided peers last.
+
+3.2.1 and earlier do not know `avoid_file` and do not start with it. Remove it from the config before going back to one of them.
+
 ##### failover with balance
 
 With both `balance` and `failover` on an endpoint, the peers are not primary and backups: the balancer spreads new TCP connections and new UDP associations over them, and the probes take dead ones out.
 
 - A new session goes to the peer the balancer picks. If that peer is down, the others share what it would get, in the proportions of their weights: `roundrobin` moves on to its next peer, and with `iphash` each client of the dead peer has its own fixed substitute, so it still stays on one peer and the clients of the other peers are not moved. One failed probe does not move anything.
-- TCP: if the dial fails, the same client connection retries on the next ready peers, as above.
+- A peer of weight 0 stands by: it takes new sessions only while every peer with a weight is down or [avoided](#avoid_file).
+- TCP: if the dial fails, the same client connection retries on the next ready peers, as above, those with a weight first.
 - UDP: associations are balanced too (with `balance` alone, UDP only uses `remote`). An association keeps its peer until that peer is down, then moves to another one that is alive.
 - A peer that comes back takes new sessions again after `rise` successes. `hold` is not used.
 - `balance` needs one weight per peer.

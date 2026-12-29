@@ -79,6 +79,15 @@ impl Balancer {
         }
     }
 
+    /// Peer `i` has a weight above zero. One that no weight was given for counts as well.
+    pub fn has_weight(&self, i: usize) -> bool {
+        match self {
+            Balancer::Off => true,
+            Balancer::IpHash(iphash) => iphash.has_weight(i),
+            Balancer::RoundRobin(rr) => rr.has_weight(i),
+        }
+    }
+
     /// Select next peer.
     pub fn next(&self, ctx: BalanceCtx) -> Option<Token> {
         match self {
@@ -86,5 +95,19 @@ impl Balancer {
             Balancer::IpHash(iphash) => iphash.next(ctx.src_ip),
             Balancer::RoundRobin(rr) => rr.next(&()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn has_weight() {
+        for strategy in [Strategy::IpHash, Strategy::RoundRobin] {
+            let balancer = Balancer::new(strategy, &[5, 0, 1]);
+            assert_eq!([0, 1, 2, 3].map(|i| balancer.has_weight(i)), [true, false, true, true]);
+        }
+        assert!(Balancer::new(Strategy::Off, &[]).has_weight(0));
     }
 }

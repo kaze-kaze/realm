@@ -18,6 +18,12 @@ pub struct RoundRobin {
     total: u8,
 }
 
+impl RoundRobin {
+    pub(crate) fn has_weight(&self, i: usize) -> bool {
+        self.nodes.lock().unwrap().get(i).is_none_or(|x| x.weight > 0)
+    }
+}
+
 impl Balance for RoundRobin {
     type State = ();
 
@@ -117,6 +123,20 @@ mod tests {
         println!("min diff: {}", min_diff.min());
         println!("max diff: {}", max_diff.max());
         println!("mean diff: {}", mean_diff.mean());
+    }
+
+    /// A weight of zero is never picked, from the first call on.
+    #[test]
+    fn rr_zero_weight_never_picked() {
+        let rr = RoundRobin::new(&[2, 1, 0]);
+        let first: Vec<u8> = (0..6).map(|_| rr.next(&()).unwrap().0).collect();
+        assert_eq!(first, [0, 1, 0, 0, 1, 0]);
+
+        let mut distro = [0usize; 3];
+        for _ in 0..300_000 {
+            distro[rr.next(&()).unwrap().0 as usize] += 1;
+        }
+        assert_eq!(distro, [200_000, 100_000, 0]);
     }
 
     #[test]

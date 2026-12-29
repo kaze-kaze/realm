@@ -166,6 +166,9 @@ pub struct Failover {
     /// `balance` is on: peers share new sessions, none of them stands by.
     #[cfg(feature = "balance")]
     balanced: bool,
+    /// Peers with a weight above zero, as a bitmap: all of them without `balance`.
+    #[cfg(feature = "balance")]
+    weighted: u8,
 }
 
 impl Failover {
@@ -224,6 +227,8 @@ impl Failover {
             state,
             #[cfg(feature = "balance")]
             balanced,
+            #[cfg(feature = "balance")]
+            weighted: weighted(&conn_opts.balancer),
         }
     }
 
@@ -238,14 +243,35 @@ impl Failover {
     }
 
     /// Peer to dial after the peers in `tried` failed, if any is ready: by priority,
-    /// or with `balance` on (`ring`) the next one around after the last that was tried.
+    /// or with `balance` on (`ring`) the next one around after the last that was tried,
+    /// those of weight 0 last.
     pub fn retry_peer(&self, snap: Snapshot, tried: &[usize], ring: bool) -> Option<usize> {
+        #[cfg(feature = "balance")]
+        let weighted = self.weighted;
+        #[cfg(not(feature = "balance"))]
+        let weighted = u8::MAX;
+
         let n = self.peers.len();
-        let ok = |i: &usize| snap.is_ready(*i) && !tried.contains(i);
-        match tried.last() {
-            Some(&last) if ring => (1..n).map(|k| (last + k) % n).find(ok),
-            _ => (0..n).find(ok),
-        }
+        let first = match tried.last() {
+            Some(&last) if ring => last + 1,
+            _ => 0,
+        };
+        (0..n)
+            .map(|k| (first + k) % n)
+            .filter(|i| snap.is_ready(*i) && !tried.contains(i))
+            // the first one of the smallest key
+            .min_by_key(|&i| weighted >> i & 1 == 0)
+    }
+
+    /// Peers that new sessions of a dead peer are shared by, as a bitmap. A peer of
+    /// weight 0 is only used while no peer with a weight is alive.
+    #[cfg(feature = "balance")]
+    fn candidates(&self, snap: Snapshot) -> u8 {
+        let (up, ready) = (snap.0 as u8, (snap.0 >> 8) as u8);
+        [self.weighted & ready, self.weighted & up, ready]
+            .into_iter()
+            .find(|&x| x != 0)
+            .unwrap_or(up)
     }
 
     /// Peer an existing udp association should use: stay unless its peer is down
@@ -266,9 +292,9 @@ impl Failover {
     /// It is the balancer's choice while that peer is alive, even right after one
     /// failed probe, so `iphash` stays sticky. When it is down, what the dead peer
     /// would get is shared by the others in their own proportions instead of all
-    /// of it falling on its neighbour: round robin is asked again until it names a
-    /// ready peer, ip hash names the peer that comes next for `src` among the ready
-    /// ones, the same one every time, which keeps a client on one peer.
+    /// of it falling on its neighbour: round robin is asked again until it names one
+    /// of the [`Failover::candidates`], ip hash names the one of them that comes next
+    /// for `src`, the same one every time, which keeps a client on one peer.
     pub(crate) fn balanced_peer(&self, conn_opts: &ConnectOpts, src: &IpAddr, snap: Snapshot) -> Option<usize> {
         #[cfg(feature = "balance")]
         if self.balanced {
@@ -284,22 +310,18 @@ impl Failover {
             if snap.is_up(want) || !snap.any_up() {
                 return Some(want);
             }
+            let among = self.candidates(snap);
             if let realm_lb::Balancer::IpHash(iphash) = &conn_opts.balancer {
-                let among = |ok: &dyn Fn(usize) -> bool| {
-                    let next = iphash.next_among(src, |i| i < n && ok(i));
-                    next.map(|t| t.0 as usize)
-                };
-                // ready peers first, then, as `pick_among` does, those merely alive
-                let next = among(&|i| snap.is_ready(i)).or_else(|| among(&|i| snap.is_up(i)));
-                return Some(next.unwrap_or(want));
+                let next = iphash.next_among(src, |i| i < n && among >> i & 1 == 1);
+                return Some(next.map_or(want, |t| t.0 as usize));
             }
             for _ in 0..TRIES {
                 match ask(src) {
-                    Some(i) if snap.is_ready(i) => return Some(i),
+                    Some(i) if among >> i & 1 == 1 => return Some(i),
                     _ => {}
                 }
             }
-            return Some(pick_among(n, snap, want));
+            return Some(pick_among(n, among, want));
         }
         let _ = (conn_opts, src, snap);
         None
@@ -325,17 +347,15 @@ impl Failover {
 }
 
 #[cfg(feature = "balance")]
-fn pick_among(n: usize, snap: Snapshot, want: usize) -> usize {
-    let want = want % n;
-    if snap.is_up(want) {
-        return want;
-    }
-    let after = |k: usize| (want + k) % n;
-    (1..n)
-        .map(after)
-        .find(|&i| snap.is_ready(i))
-        .or_else(|| (1..n).map(after).find(|&i| snap.is_up(i)))
-        .unwrap_or(want)
+fn weighted(balancer: &realm_lb::Balancer) -> u8 {
+    (0..MAX_PEERS).fold(0, |x, i| x | (balancer.has_weight(i) as u8) << i)
+}
+
+/// The first peer of the bitmap `among` from `want` on, wrapping around.
+#[cfg(feature = "balance")]
+fn pick_among(n: usize, among: u8, want: usize) -> usize {
+    let mut ring = (0..n).map(|k| (want + k) % n);
+    ring.find(|i| among >> i & 1 == 1).unwrap_or(want % n)
 }
 
 /// Collect `[raddr, extra_raddrs..]` as socket addresses.
@@ -902,22 +922,23 @@ mod tests {
     #[cfg(feature = "balance")]
     #[test]
     fn balanced_pick() {
-        let snap = |up: u8, ready: u8| Snapshot::pack(0, up, ready);
-        // the wanted peer while it is alive, even right after one failed probe
-        assert_eq!(pick_among(3, snap(0b111, 0b111), 1), 1);
-        assert_eq!(pick_among(3, snap(0b111, 0b101), 1), 1);
-        // down: the next ready peer after it, wrapping around
-        assert_eq!(pick_among(3, snap(0b101, 0b101), 1), 2);
-        assert_eq!(pick_among(3, snap(0b011, 0b011), 2), 0);
-        assert_eq!(pick_among(3, snap(0b100, 0b100), 0), 2);
-        // a ready peer wins over one that is only alive
-        assert_eq!(pick_among(3, snap(0b110, 0b100), 0), 2);
-        // nothing ready: at least an alive one
-        assert_eq!(pick_among(3, snap(0b100, 0b000), 0), 2);
-        // nothing alive: keep the wanted one
-        assert_eq!(pick_among(3, snap(0b000, 0b000), 1), 1);
+        // the wanted peer if it is one of them, else the next one, wrapping around
+        assert_eq!(pick_among(3, 0b111, 1), 1);
+        assert_eq!(pick_among(3, 0b101, 1), 2);
+        assert_eq!(pick_among(3, 0b011, 2), 0);
+        assert_eq!(pick_among(3, 0b100, 0), 2);
+        // none: keep the wanted one
+        assert_eq!(pick_among(3, 0b000, 1), 1);
         // a weight list longer than the peers cannot index out of range
-        assert_eq!(pick_among(2, snap(0b11, 0b11), 5), 1);
+        assert_eq!(pick_among(2, 0b11, 5), 1);
+
+        let fo = four_peers(true);
+        let among = |up: u8, ready: u8| fo.candidates(Snapshot::pack(0, up, ready));
+        // a ready peer wins over one that is only alive
+        assert_eq!(among(0b110, 0b100), 0b100);
+        // nothing ready: at least an alive one
+        assert_eq!(among(0b100, 0b000), 0b100);
+        assert_eq!(among(0b000, 0b000), 0b000);
     }
 
     fn four_peers(balanced: bool) -> Failover {
@@ -927,6 +948,8 @@ mod tests {
             state: Arc::new(AtomicU32::new(0)),
             #[cfg(feature = "balance")]
             balanced,
+            #[cfg(feature = "balance")]
+            weighted: u8::MAX,
         }
     }
 
@@ -1032,6 +1055,144 @@ mod tests {
         assert!(n[2] > clients.len() / 4, "clients of an alive peer stay: {:?}", n);
         let n = ready(0b0110, 0b0000);
         assert!(n[0] == 0 && n[1] > 0 && n[2] > 0 && n[3] == 0);
+    }
+
+    /// `Failover` over one peer per weight, and the options that carry its balancer.
+    #[cfg(feature = "balance")]
+    fn weighted_peers(strategy: realm_lb::Strategy, weights: &[u8]) -> (Failover, ConnectOpts) {
+        let opts = ConnectOpts {
+            balancer: realm_lb::Balancer::new(strategy, weights),
+            ..Default::default()
+        };
+        let fo = Failover {
+            peers: (1..=weights.len() as u16)
+                .map(|p| SocketAddr::from(([127, 0, 0, 1], p)))
+                .collect(),
+            state: Arc::new(AtomicU32::new(0)),
+            balanced: true,
+            weighted: weighted(&opts.balancer),
+        };
+        (fo, opts)
+    }
+
+    /// Sessions per peer over `clients` different clients.
+    #[cfg(feature = "balance")]
+    fn spread<const N: usize>(fo: &Failover, opts: &ConnectOpts, snap: Snapshot, clients: u32) -> [usize; N] {
+        let mut n = [0; N];
+        for i in 0..clients {
+            let src = std::net::Ipv4Addr::from(0x7f00_0000 + i * 7919).into();
+            n[fo.balanced_peer(opts, &src, snap).unwrap()] += 1;
+        }
+        n
+    }
+
+    /// Two peers share the load and a third one, of weight 0, takes over only while
+    /// both are down: fall 2 of 3, rise 16.
+    #[cfg(feature = "balance")]
+    #[test]
+    fn weight_zero_peer_is_standby_only() {
+        const NORMAL: [usize; 3] = [2000, 1000, 0];
+
+        let (fo, opts) = weighted_peers(realm_lb::Strategy::RoundRobin, &[2, 1, 0]);
+        let new = |snap: Snapshot| spread::<3>(&fo, &opts, snap, 3000);
+        // where an existing udp association on peer 0, 1, 2 goes
+        let assoc = |snap: Snapshot| -> [usize; 3] {
+            let src = IpAddr::from([127, 0, 0, 1]);
+            std::array::from_fn(|cur| {
+                Failover::repick_balanced(snap, cur, fo.balanced_peer(&opts, &src, snap).unwrap())
+            })
+        };
+        let mut fsm = Fsm::new(
+            3,
+            &FailoverOpts {
+                fall: 2,
+                window: 3,
+                rise: 16,
+                ..Default::default()
+            },
+        );
+        let mut t = Instant::now();
+        let mut rounds = |round: [Probe; 3], times: usize| {
+            for _ in 0..times {
+                t += Duration::from_secs(1);
+                fsm.update(&round, t);
+            }
+            fsm.snapshot()
+        };
+
+        // before the first probe round, and all healthy
+        assert_eq!(new(rounds([O, O, O], 0)), NORMAL);
+        let s = rounds([O, O, O], 3);
+        assert_eq!(new(s), NORMAL);
+        assert_eq!(assoc(s), [0, 1, 2]);
+
+        // one failed probe keeps the share of peer 0, the second takes it down
+        assert_eq!(new(rounds([F, O, O], 1)), NORMAL);
+        let s = rounds([F, O, O], 1);
+        assert!(!s.is_up(0) && s.is_up(1) && s.is_up(2));
+        assert_eq!(new(s), [0, 3000, 0]);
+        assert_eq!(assoc(s), [1, 1, 2]);
+
+        // peer 1 fails one probe as well: still alive, so still ahead of peer 2
+        let s = rounds([F, F, O], 1);
+        assert!(!s.is_up(0) && s.is_up(1) && !s.is_ready(1) && s.is_ready(2));
+        assert_eq!(new(s), [0, 3000, 0]);
+
+        // both down: peer 2 takes every new session and every association
+        let s = rounds([F, F, O], 1);
+        assert!(!s.is_up(0) && !s.is_up(1) && s.is_up(2));
+        assert_eq!(new(s), [0, 0, 3000]);
+        assert_eq!(assoc(s), [2, 2, 2]);
+
+        // both answer again: up after `rise`, an association on peer 2 stays there
+        assert_eq!(new(rounds([O, O, O], 15)), [0, 0, 3000]);
+        let s = rounds([O, O, O], 1);
+        assert_eq!(new(s), NORMAL);
+        assert_eq!(assoc(s), [0, 1, 2]);
+
+        // peer 1 down alone, then peer 0 fails one probe
+        let s = rounds([O, F, O], 2);
+        assert_eq!(new(s), [3000, 0, 0]);
+        assert_eq!(assoc(s), [0, 0, 2]);
+        let s = rounds([F, F, O], 1);
+        assert!(s.is_up(0) && !s.is_ready(0) && !s.is_up(1));
+        assert_eq!(new(s), [3000, 0, 0]);
+        assert_eq!(new(rounds([O, O, O], 16)), NORMAL);
+
+        // all down: the balancer's own choice, nothing moves
+        let s = rounds([F, F, F], 2);
+        assert!(!s.any_up());
+        assert_eq!(new(s), NORMAL);
+        assert_eq!(assoc(s), [0, 1, 2]);
+    }
+
+    /// A peer with a weight that is alive but failed its latest probe comes before a
+    /// ready one of weight 0.
+    #[cfg(feature = "balance")]
+    #[test]
+    fn weighted_with_one_failed_probe_beats_weightless() {
+        for strategy in [realm_lb::Strategy::RoundRobin, realm_lb::Strategy::IpHash] {
+            let (fo, opts) = weighted_peers(strategy, &[5, 1, 0]);
+            let new = |up, ready| spread::<3>(&fo, &opts, Snapshot::pack(0, up, ready), 600);
+            assert_eq!(new(0b110, 0b100), [0, 600, 0], "{}", strategy);
+            assert_eq!(new(0b101, 0b100), [600, 0, 0], "{}", strategy);
+            assert_eq!(new(0b100, 0b100), [0, 0, 600], "{}", strategy);
+            assert_eq!(new(0b100, 0b000), [0, 0, 600], "{}", strategy);
+        }
+    }
+
+    #[cfg(feature = "balance")]
+    #[test]
+    fn retry_prefers_weighted() {
+        let (fo, _) = weighted_peers(realm_lb::Strategy::RoundRobin, &[5, 1, 0]);
+        let all = Snapshot::pack(0, 0b111, 0b111);
+        // not the next one around the ring, which has no weight
+        assert_eq!(fo.retry_peer(all, &[1], true), Some(0));
+        assert_eq!(fo.retry_peer(all, &[1, 0], true), Some(2));
+        assert_eq!(fo.retry_peer(all, &[0], true), Some(1));
+        // a retry only goes to a ready peer, of weight 0 if there is no other
+        assert_eq!(fo.retry_peer(Snapshot::pack(0, 0b111, 0b110), &[1], true), Some(2));
+        assert_eq!(fo.retry_peer(Snapshot::pack(0, 0b100, 0b100), &[2], true), None);
     }
 
     #[test]
@@ -1252,6 +1413,8 @@ mod tests {
             state: Arc::new(AtomicU32::new(0)),
             #[cfg(feature = "balance")]
             balanced: false,
+            #[cfg(feature = "balance")]
+            weighted: u8::MAX,
         };
         let both_up = Snapshot::pack(0, 0b11, 0b11);
         let primary_down = Snapshot::pack(1, 0b10, 0b10);

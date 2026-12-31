@@ -2,6 +2,9 @@
 level = "warn"
 output = "realm.log"
 
+[stats]
+file = "/var/lib/realm/stats.json"
+
 [dns]
 mode = "ipv4_only"
 protocol = "tcp_and_udp"

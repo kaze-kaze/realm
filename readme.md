@@ -21,6 +21,7 @@ What it adds:
 - [avoid_file](#avoid_file): let another program steer new sessions away from a peer that is alive but not good.
 - [udp_no_fragment](#networkudp_no_fragment-bool): do not fragment the datagrams of QUIC based services.
 - [iphash](#endpointbalance-string) that follows the weights.
+- [stats](#stats): keep the bytes relayed by every listener in a file, across restarts.
 - Fixes to what upstream does: UDP datagrams above 1500 bytes are relayed whole instead of cut off, UDP replies no longer reach the wrong client when many associations are open, the listener survives running out of file descriptors, `--tcp-keepalive-probe` is read.
 
 Upstream's binaries and container images ignore the `failover` table without a word: the relay works, and never fails over. Check the version before relying on it.
@@ -251,7 +252,7 @@ realm convert old.json
 
 Realm binds all enabled TCP and UDP listeners before starting any relay or forking into the background with `--daemon`. If any bind fails, it reports the protocol, address and error for each failed listener on stderr, then exits with a nonzero status. UDP listeners cannot share a listening address. On Linux, a wildcard address next to a specific one on the same port counts as shared, and so does `[::]:port` next to `0.0.0.0:port` unless `ipv6_only` is set. If a listener task exits after startup, realm reports its protocol and address and exits with a nonzero status so a service manager can restart it.
 
-Unknown keys in the top level, `log`, `dns`, `network`, and individual endpoints produce warnings on stderr and are ignored. This applies to TOML and JSON files, configuration directories and `REALM_CONF`. Unknown `failover` keys are errors. A rule with both TCP and UDP disabled produces a warning. Startup requires at least one enabled listener. Invalid numeric command-line arguments are errors.
+Unknown keys in the top level, `log`, `stats`, `dns`, `network`, and individual endpoints produce warnings on stderr and are ignored. This applies to TOML and JSON files, configuration directories and `REALM_CONF`. Unknown `failover` keys are errors. A rule with both TCP and UDP disabled produces a warning. Startup requires at least one enabled listener. Invalid numeric command-line arguments are errors.
 
 On supported Unix systems, realm raises the soft file descriptor limit to the hard limit at startup, including when configured through `REALM_CONF`. Set `--nofile` on the command line to request an explicit limit. Failures to set the limit produce a warning on stderr.
 
@@ -315,6 +316,8 @@ remote = "www.google.com:443"
 ├── log
 │   ├── level
 │   └── output
+├── stats
+│   └── file
 ├── dns
 │   ├── mode
 │   ├── protocol
@@ -611,6 +614,42 @@ values:
 - path (e.g. `/var/log/realm.log`)
 
 default: stdout
+
+### stats
+
+Keep the relayed bytes of every listener in a file. Off by default, and set for the whole process: an endpoint has no `stats`, and there is no command line option.
+
+```toml
+[stats]
+file = "/var/lib/realm/stats.json"
+```
+
+#### stats.file: string
+
+The file holds totals that only grow, one entry for each listening address (one line, wrapped here):
+
+```json
+{
+  "version": 1,
+  "listeners": {
+    "0.0.0.0:5000": {
+      "tcp": { "up": 123, "down": 456 },
+      "udp": { "up": 7, "down": 8 }
+    }
+  }
+}
+```
+
+- `up` is what was sent to the remote peer, `down` is what was sent to the client. A byte counts once it is written to the socket of that side, also while the connection stays open. With ws or tls it counts once that layer has taken it.
+- Packet headers, retransmissions, the PROXY header, ws and tls framing, health probes and datagrams that could not be sent do not count. So the numbers are somewhat lower than those of the network interface.
+- The file is written at startup, every 30 seconds, and on SIGTERM or SIGINT, after which realm exits with status 0 (on Windows only at startup and every 30 seconds). Its modification time tells whether realm still writes it. After a crash up to 30 seconds are missing, after a power loss possibly more.
+- A restart continues from the file. An address that is no longer in the config is dropped from it. Endpoints on the same address share an entry.
+- The file is replaced as a whole, so a reader never sees half of it, and its size depends on the number of listeners only. realm needs write access to the directory. The directory must exist, and every process needs a file of its own.
+- A file that realm does not understand is moved to `<file>.bad`, and counting starts from 0. Do not move it back while something computes differences from these totals.
+- Problems with the file never stop the relay. They are reported in the log at `warn`, or on stderr if the log is off.
+- Give `listen` a fixed port. Listeners on port 0 would all share one entry.
+
+3.2.1 and 3.3.0 warn about the `stats` table, ignore it and count nothing.
 
 ### dns
 

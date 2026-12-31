@@ -237,6 +237,7 @@ def ex06_fd_exhaustion():
 def ex07_cpu_starved_relay():
     """relay pinned to one core and saturated: probes must not time out spuriously"""
     out = {}
+    zero = {"up": 0, "down": 0}
     for name, timing in (("快速参数(0.5s/0.3s)", FAST), ("默认参数(3s/1.5s)", dict())):
         conf = fo_conf(**timing, tcp_send="ping", tcp_expect="OK", udp_send="hc:")
         for i in range(20):
@@ -259,6 +260,7 @@ udp_send = "hc:"
         pid = r.pid()
         time.sleep(4)
         t0 = cpu_ticks(pid)
+        written = r.stats and os.stat(r.stats).st_mtime
         secs = 40
         # the generators stay off the relay's core; machines with fewer cores share what is left
         gen = "taskset -c 4-9" if os.cpu_count() >= 10 else f"taskset -c 2-{os.cpu_count() - 1}"
@@ -267,11 +269,16 @@ udp_send = "hc:"
         tcp, udp = done(tcp), done(udp)
         cpu = (cpu_ticks(pid) - t0) / secs
         ev = [e[3] for e in events(r)]
-        out[name] = dict(cpu_pct=cpu, tcp_rate=tcp["rate"], tcp_err=tcp["total_err"], udp_ok=udp["total_ok"], udp_sent=udp["sent"], events=ev, alive=r.alive())
+        out[name] = dict(cpu_pct=cpu, tcp_rate=tcp["rate"], tcp_err=tcp["total_err"], udp_ok=udp["total_ok"], udp_sent=udp["sent"], events=ev, alive=r.alive(), stats_ok=True)
+        if r.stats:
+            # saved under this load, and only the port with traffic has counted: the
+            # health probes of the other twenty do not
+            used = [x for x in json.load(open(r.stats))["listeners"].values() if x["tcp"] != zero or x["udp"] != zero]
+            out[name]["stats_ok"] = os.stat(r.stats).st_mtime > written and len(used) == 1
         r.kill()
         for b in back.values():
             b.kill()
-    ok = all(v["alive"] and not v["events"] and v["tcp_err"] == 0 for v in out.values())
+    ok = all(v["alive"] and not v["events"] and v["tcp_err"] == 0 and v["stats_ok"] for v in out.values())
     record(
         "EX-07", "中继只给 1 个 CPU 核并被 TCP+UDP 流量打满（21 个 failover 端点、42 个探测任务）", "PASS" if ok else "FAIL",
         "探测任务不被转发流量饿死：0 次误判下线、0 次切换",

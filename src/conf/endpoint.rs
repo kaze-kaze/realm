@@ -195,7 +195,7 @@ impl EndpointConf {
 
 /// Report a setting that is ignored or corrected. This must not depend on the
 /// log, which is off by default: without one it goes to stderr.
-fn warn(msg: String) {
+pub(crate) fn warn(msg: String) {
     if log::log_enabled!(log::Level::Warn) {
         log::warn!("{}", msg);
     } else {

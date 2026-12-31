@@ -45,7 +45,7 @@ jobs:
       - name: test core
         run: cargo test -p realm_core --no-fail-fast --features proxy,balance,batched-udp
       - name: test core transport
-        run: cargo test -p realm_core --no-fail-fast --features transport,transport-boost,transport-tls-ring stalled_websocket_handshake_uses_tcp_timeout
+        run: cargo test -p realm_core --no-fail-fast --features transport,transport-boost,transport-tls-ring tcp::transport
       - name: test io
         run: cargo test -p realm_io
       - name: test binary

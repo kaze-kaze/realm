@@ -7,6 +7,7 @@ pub mod time;
 pub mod trick;
 pub mod endpoint;
 pub mod failover;
+pub mod traffic;
 
 mod rate_limit;
 

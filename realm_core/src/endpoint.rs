@@ -11,6 +11,7 @@ use kaminari::mix::{MixAccept, MixConnect};
 use realm_lb::Balancer;
 
 use crate::failover::FailoverOpts;
+use crate::traffic::Traffic;
 
 /// Remote address.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,6 +69,9 @@ pub struct ConnectOpts {
     /// Health checked failover over `[raddr, extra_raddrs..]`: active-standby, or
     /// with a balancer, shared by the peers that are alive.
     pub failover: Option<FailoverOpts>,
+
+    /// Count the relayed bytes. The relays of an endpoint share these counters.
+    pub traffic: Option<Traffic>,
 }
 
 impl ConnectOpts {

@@ -6,16 +6,32 @@ use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::time::Duration;
 use tokio::net::TcpStream;
 
-pub async fn run_relay(local: TcpStream, remote: TcpStream, timeout: Option<Duration>) -> Result<()> {
+use realm_io::{CopyBuffer, bidi_copy_buf_with_timeout, buf_size};
+
+use crate::traffic::Flow;
+
+pub async fn run_relay(
+    local: TcpStream,
+    remote: TcpStream,
+    timeout: Option<Duration>,
+    flow: Option<&Flow>,
+) -> Result<()> {
     #[cfg(target_os = "linux")]
-    return relay_with_pipes(local, remote, timeout, new_checked_pipe, realm_io::Pipe::new).await;
+    return relay_with_pipes(local, remote, timeout, flow, new_checked_pipe, realm_io::Pipe::new).await;
 
     #[cfg(not(target_os = "linux"))]
-    relay_in_memory(local, remote, timeout).await
+    relay_in_memory(local, remote, timeout, flow).await
 }
 
-async fn relay_in_memory(mut local: TcpStream, mut remote: TcpStream, timeout: Option<Duration>) -> Result<()> {
-    realm_io::bidi_copy_with_timeout(&mut local, &mut remote, timeout)
+async fn relay_in_memory(
+    mut local: TcpStream,
+    mut remote: TcpStream,
+    timeout: Option<Duration>,
+    flow: Option<&Flow>,
+) -> Result<()> {
+    let up = CopyBuffer::new(vec![0u8; buf_size()]).with_counter(flow.map(|f| f.up.clone()));
+    let down = CopyBuffer::new(vec![0u8; buf_size()]).with_counter(flow.map(|f| f.down.clone()));
+    bidi_copy_buf_with_timeout(&mut local, &mut remote, up, down, timeout)
         .await
         .map(|_| ())
 }
@@ -25,6 +41,7 @@ async fn relay_with_pipes(
     mut local: TcpStream,
     mut remote: TcpStream,
     timeout: Option<Duration>,
+    flow: Option<&Flow>,
     make_forward: impl FnOnce() -> Result<realm_io::Pipe>,
     make_reverse: impl FnOnce() -> Result<realm_io::Pipe>,
 ) -> Result<()> {
@@ -34,6 +51,8 @@ async fn relay_with_pipes(
     let pipes = make_forward().and_then(|forward| make_reverse().map(|reverse| (forward, reverse)));
     match pipes {
         Ok((forward, reverse)) => {
+            let forward = CopyBuffer::new(forward).with_counter(flow.map(|f| f.up.clone()));
+            let reverse = CopyBuffer::new(reverse).with_counter(flow.map(|f| f.down.clone()));
             if try_bidi_zero_copy_with_pipes(&mut local, &mut remote, forward, reverse, timeout)
                 .await?
                 .is_some()
@@ -52,7 +71,7 @@ async fn relay_with_pipes(
             }
         }
     }
-    relay_in_memory(local, remote, timeout).await
+    relay_in_memory(local, remote, timeout, flow).await
 }
 
 #[cfg(target_os = "linux")]
@@ -127,7 +146,8 @@ mod tests {
         let remote = TcpStream::connect(addr).await.unwrap();
         let (mut server, _) = listener.accept().await.unwrap();
         let mut reverse_failed = false;
-        let relay = relay_with_pipes(local, remote, None, realm_io::Pipe::new, || {
+        let flow = Flow::default();
+        let relay = relay_with_pipes(local, remote, None, Some(&flow), realm_io::Pipe::new, || {
             reverse_failed = true;
             Err(std::io::Error::from_raw_os_error(libc::EMFILE))
         });
@@ -148,6 +168,7 @@ mod tests {
             .unwrap();
         result.unwrap();
         assert!(reverse_failed);
+        assert_eq!((flow.up.load(Relaxed), flow.down.load(Relaxed)), (7, 5));
     }
 }
 
@@ -204,5 +225,34 @@ mod half_close_tests {
         assert_eq!(copied, (0, 1));
         assert_eq!(client.read_u8().await.unwrap(), b'r');
         assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_partial_write_is_counted_before_the_error() {
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering::Relaxed;
+        use realm_io::{AtomicU64, CopyBuffer};
+
+        let (mut client, mut local) = duplex(64);
+        let (mut remote, server) = duplex(1);
+        let up = Arc::new(AtomicU64::new(0));
+        let relay = async {
+            let forward = CopyBuffer::new(vec![0; 64]).with_counter(Some(up.clone()));
+            let reverse = CopyBuffer::new(vec![0; 64]);
+            realm_io::bidi_copy_buf_with_timeout(&mut local, &mut remote, forward, reverse, None).await
+        };
+        let hang_up = async {
+            client.write_all(b"ab").await.unwrap();
+            // the first byte fills the pipe, the second one is still with the relay
+            while up.load(Relaxed) == 0 {
+                tokio::task::yield_now().await;
+            }
+            drop(server);
+        };
+        let (result, ()) = timeout(Duration::from_secs(1), async { tokio::join!(relay, hang_up) })
+            .await
+            .unwrap();
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+        assert_eq!(up.load(Relaxed), 1);
     }
 }

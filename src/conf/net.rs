@@ -142,6 +142,9 @@ impl Config for NetConf {
             // from endpoint
             failover: None,
 
+            // from stats
+            traffic: None,
+
             #[cfg(feature = "transport")]
             transport: None,
 

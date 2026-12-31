@@ -106,18 +106,19 @@ pub async fn connect_and_relay(
 
     // relay
     let half_close_timeout = conn_opts.as_ref().half_close_timeout();
+    let flow = conn_opts.traffic.as_ref().map(|t| &t.tcp);
     let res = {
         #[cfg(feature = "transport")]
         {
             if let Some((ac, cc)) = transport {
-                transport::run_relay(local, remote, ac, cc, *connect_timeout, half_close_timeout).await
+                transport::run_relay(local, remote, ac, cc, *connect_timeout, half_close_timeout, flow).await
             } else {
-                plain::run_relay(local, remote, half_close_timeout).await
+                plain::run_relay(local, remote, half_close_timeout, flow).await
             }
         }
         #[cfg(not(feature = "transport"))]
         {
-            plain::run_relay(local, remote, half_close_timeout).await
+            plain::run_relay(local, remote, half_close_timeout, flow).await
         }
     };
 

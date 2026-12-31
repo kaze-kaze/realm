@@ -1,7 +1,10 @@
 use std::io::{ErrorKind, Result};
 use std::marker::PhantomData;
+use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
 use std::task::{ready, Context, Poll};
 
+use portable_atomic::AtomicU64;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 /// A wrapper of its underlying buffer(array, vector, unix pipe...).
@@ -12,6 +15,7 @@ pub struct CopyBuffer<B, SR, SW> {
     pub(crate) cap: usize,
     pub(crate) amt: u64,
     pub(crate) buf: B,
+    counter: Option<Arc<AtomicU64>>,
     _marker: PhantomData<SR>,
     __marker: PhantomData<SW>,
 }
@@ -26,9 +30,16 @@ impl<B, SR, SW> CopyBuffer<B, SR, SW> {
             cap: 0,
             amt: 0,
             buf,
+            counter: None,
             _marker: PhantomData,
             __marker: PhantomData,
         }
+    }
+
+    /// Add every written byte to `counter` as well, while the copy is running.
+    pub fn with_counter(mut self, counter: Option<Arc<AtomicU64>>) -> Self {
+        self.counter = counter;
+        self
     }
 }
 
@@ -97,6 +108,9 @@ where
                 } else {
                     self.pos += i;
                     self.amt += i as u64;
+                    if let Some(counter) = &self.counter {
+                        counter.fetch_add(i as u64, Relaxed);
+                    }
                     self.need_flush = true;
                 }
             }

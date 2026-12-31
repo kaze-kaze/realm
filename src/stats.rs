@@ -225,3 +225,33 @@ fn stop_signal() -> oneshot::Receiver<()> {
 fn stop_signal() -> oneshot::Receiver<()> {
     oneshot::channel().1
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Also without a signal handler, when the timer alone keeps the task going.
+    #[tokio::test(start_paused = true)]
+    async fn the_totals_are_saved_every_30_seconds() {
+        let path = std::env::temp_dir().join(format!("realm-stats-{}-timer", std::process::id()));
+        let addr = "192.0.2.1:1".parse().unwrap();
+        let traffic = Traffic::default();
+        let stats = Stats {
+            path: path.clone(),
+            listeners: BTreeMap::from([(addr, traffic.clone())]),
+            failing: false,
+        };
+        let task = tokio::spawn(stats.run(oneshot::channel().1));
+
+        tokio::time::sleep(Duration::from_secs(29)).await;
+        assert!(!path.exists());
+        for total in [5, 9] {
+            traffic.tcp.up.store(total, Relaxed);
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            let saved: Totals = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(saved.listeners[&addr].tcp.up, total);
+        }
+        task.abort();
+        fs::remove_file(path).unwrap();
+    }
+}

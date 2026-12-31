@@ -9,6 +9,7 @@ use realm::conf::{Config, FullConf, LogConf, DnsConf, EndpointConf, EndpointInfo
 use realm::core::{tcp, udp};
 use realm::core::endpoint::Endpoint;
 use realm::core::failover::Proto;
+use realm::stats::Stats;
 use realm::ENV_CONFIG;
 
 cfg_if! {
@@ -76,6 +77,7 @@ fn start_from_conf(full: FullConf, startup: cmd::Startup) -> ExitCode {
         log: log_conf,
         dns: dns_conf,
         endpoints: endpoints_conf,
+        stats: stats_conf,
         ..
     } = full;
 
@@ -89,7 +91,11 @@ fn start_from_conf(full: FullConf, startup: cmd::Startup) -> ExitCode {
     setup_dns(dns_conf);
     setup_transport();
 
-    let endpoints = build_endpoints(endpoints_conf);
+    let mut endpoints = build_endpoints(endpoints_conf);
+    let stats = stats_conf.build().map(|file| {
+        println!("stats: file={}", file.display());
+        Stats::attach(file, &mut endpoints)
+    });
     let Some(listeners) = bind_listeners(&endpoints, Listener::bind) else {
         return ExitCode::FAILURE;
     };
@@ -101,7 +107,7 @@ fn start_from_conf(full: FullConf, startup: cmd::Startup) -> ExitCode {
     for ep in &endpoints {
         println!("inited: {}", ep.endpoint);
     }
-    execute(listeners)
+    execute(listeners, stats)
 }
 
 fn build_endpoints(configs: Vec<EndpointConf>) -> Vec<EndpointInfo> {
@@ -147,14 +153,14 @@ fn setup_transport() {
     }
 }
 
-fn execute(listeners: BoundListeners<'_>) -> ! {
+fn execute(listeners: BoundListeners<'_>, stats: Option<Stats>) -> ! {
     #[cfg(feature = "multi-thread")]
     {
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
             .unwrap()
-            .block_on(run(listeners))
+            .block_on(run(listeners, stats))
     }
 
     #[cfg(not(feature = "multi-thread"))]
@@ -163,7 +169,7 @@ fn execute(listeners: BoundListeners<'_>) -> ! {
             .enable_all()
             .build()
             .unwrap()
-            .block_on(run(listeners))
+            .block_on(run(listeners, stats))
     }
 }
 
@@ -218,7 +224,10 @@ fn bind_listeners<'a, L>(
     (!failed).then_some(listeners)
 }
 
-async fn run(listeners: BoundListeners<'_>) -> ! {
+async fn run(listeners: BoundListeners<'_>, stats: Option<Stats>) -> ! {
+    if let Some(stats) = stats {
+        stats.start();
+    }
     let workers = listeners.into_iter().map(|(proto, endpoint, listener)| {
         let worker = tokio::spawn(listener.run(endpoint.clone()));
         (proto, endpoint.laddr, worker)

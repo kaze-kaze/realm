@@ -172,6 +172,8 @@ impl SendBudget {
 #[derive(Debug, Default)]
 pub struct SendStats {
     pub sent: usize,
+    /// Payload of the `sent` datagrams.
+    pub bytes: u64,
     pub dropped: usize,
     pub error: Option<Error>,
 }
@@ -414,11 +416,12 @@ mod common {
         for pkt in pkts.skip(batch.processed()) {
             let addr = SockAddr::from(pkt.addr.inner);
             let end = batch.processed() + 1;
+            let mut bytes = 0;
             batch.drive(end, no_fragment, |_, fragmented| {
-                try_send(sock, check_ready, fragmented, || {
-                    send_packet(&raw, pkt, &addr).map(|_| 1)
-                })
+                bytes += try_send(sock, check_ready, fragmented, || send_packet(&raw, pkt, &addr))? as u64;
+                Ok(1)
             });
+            batch.stats.bytes += bytes;
             if batch.processed() < end {
                 return;
             }
@@ -592,10 +595,17 @@ mod linux {
         // addresses, iovecs, and packet data they point to remain live below.
         let msgs = unsafe { std::slice::from_raw_parts_mut(msgs.as_mut_ptr().cast::<MmsgHdr>(), initialized) };
         let fd = sock.as_raw_fd();
+        let mut bytes = 0;
         batch.drive(batch.total, no_fragment, |cursor, fragmented| {
             let end = if fragmented { cursor + 1 } else { initialized };
-            try_send(sock, check_ready, fragmented, || send_batch(fd, &mut msgs[cursor..end]))
+            let n = try_send(sock, check_ready, fragmented, || send_batch(fd, &mut msgs[cursor..end]))?;
+            bytes += msgs[cursor..cursor + n]
+                .iter()
+                .map(|msg| u64::from(msg.nbytes()))
+                .sum::<u64>();
+            Ok(n)
         });
+        batch.stats.bytes += bytes;
     }
 
     #[inline]
@@ -933,10 +943,11 @@ mod tests {
         let tx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let to = rx.local_addr().unwrap().into();
         let invalid = SocketAddr::from(([127, 0, 0, 1], 0)).into();
+        const SIZES: [usize; 3] = [11, 37, 53];
         let mut pkts = [Packet::new(), Packet::new(), Packet::new()];
         for (i, pkt) in pkts.iter_mut().enumerate() {
             pkt.buf[0] = i as u8;
-            pkt.received(1, &[]);
+            pkt.received(SIZES[i], &[]);
         }
         for expired in [false, true] {
             let group = pkts
@@ -946,18 +957,18 @@ mod tests {
             let mut budget = SendBudget::new(Duration::from_millis(200));
             budget.deadline = expired.then(Instant::now);
             let stats = send_all(&tx, group, false, &mut budget).await;
-            assert_eq!((stats.sent, stats.dropped), (2, 1));
+            assert_eq!((stats.sent, stats.dropped, stats.bytes), (2, 1, 64));
             assert_eq!(stats.error.unwrap().kind(), ErrorKind::InvalidInput);
             for expected in [0, 2] {
-                let mut buf = [0; 1];
+                let mut buf = [0; 64];
                 assert_eq!(
                     tokio::time::timeout(Duration::from_secs(1), rx.recv(&mut buf))
                         .await
                         .unwrap()
                         .unwrap(),
-                    1
+                    SIZES[expected]
                 );
-                assert_eq!(buf, [expected]);
+                assert_eq!(buf[0], expected as u8);
             }
         }
     }

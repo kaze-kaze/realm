@@ -1,6 +1,6 @@
 [package]
 name = "realm"
-version = "3.3.0"
+version = "3.4.0"
 authors = ["zhboner <zhboner@gmail.com>"]
 edition = "2021"
 
@@ -34,7 +34,7 @@ futures = "0.3"
 walkdir = "2"
 
 # runtime
-tokio = { version = "1", features = ["rt"] }
+tokio = { version = "1", features = ["rt", "time"] }
 
 # logger
 log = "0.4"
@@ -50,6 +50,10 @@ serde_json = "1"
 # malloc
 mimalloc = { version = "0.1", optional = true, default-features = false }
 
+[target.'cfg(unix)'.dependencies]
+# save the stats when stopped
+tokio = { version = "1", features = ["signal"] }
+
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
 jemallocator = { version = "0.5", optional = true }
 mmap-allocator = { version = "0.3", optional = true }
@@ -57,7 +61,7 @@ mmap-allocator = { version = "0.3", optional = true }
 
 [dev-dependencies]
 env_logger = "0.11"
-tokio = { version = "1", features = ["macros"] }
+tokio = { version = "1", features = ["macros", "test-util"] }
 
 
 [features]

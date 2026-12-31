@@ -30,7 +30,7 @@ You can also build your own image from the released binaries:
 ```dockerfile
 FROM alpine:latest
 
-ARG VERSION="v3.3.0"
+ARG VERSION="v3.4.0"
 
 WORKDIR /realm
 

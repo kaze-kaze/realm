@@ -194,12 +194,17 @@ def stats(ns):
 
 
 def realm(conf, binary=NEW, ns="r", level="warn", name=None, prefix="", args=""):
-    """Start realm in the relay namespace with the given toml text."""
+    """Start realm in the relay namespace with the given toml text.
+    With LAB_STATS=1 it also counts the relayed bytes, in the file `.stats` of the result."""
     os.makedirs(OUT, exist_ok=True)
     path = f"{OUT}/realm-{name or int(time.time() * 1000)}.toml"
+    stats = path.replace(".toml", ".stats.json") if os.environ.get("LAB_STATS") else None
+    if stats:
+        conf = f'[stats]\nfile = "{stats}"\n' + conf
     with open(path, "w") as f:
         f.write(f'[log]\nlevel = "{level}"\noutput = "stdout"\n' + conf)
     p = Proc(ns, f"{binary} -c {path} {args}", os.path.basename(binary), prefix=prefix)
+    p.stats = stats
     time.sleep(0.4)
     if not p.alive():
         raise RuntimeError(f"realm exited: {p.text()}")

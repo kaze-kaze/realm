@@ -1,0 +1,31 @@
+[
+ {
+  "id": "EX-07",
+  "title": "中继只给 1 个 CPU 核并被 TCP+UDP 流量打满（21 个 failover 端点、42 个探测任务）",
+  "status": "PASS",
+  "expect": "探测任务不被转发流量饿死：0 次误判下线、0 次切换",
+  "observed": "快速参数(0.5s/0.3s)：中继 CPU 100%，TCP 1111 连接/秒（失败 0），UDP 送达 1877386/5925936，事件 0 条；默认参数(3s/1.5s)：中继 CPU 100%，TCP 1147 连接/秒（失败 0），UDP 送达 1892180/5926018，事件 0 条",
+  "detail": {
+   "快速参数(0.5s/0.3s)": {
+    "cpu_pct": 99.75,
+    "tcp_rate": 1110.6,
+    "tcp_err": 0,
+    "udp_ok": 1877386,
+    "udp_sent": 5925936,
+    "events": [],
+    "alive": true,
+    "stats_ok": true
+   },
+   "默认参数(3s/1.5s)": {
+    "cpu_pct": 99.9,
+    "tcp_rate": 1147.4,
+    "tcp_err": 0,
+    "udp_ok": 1892180,
+    "udp_sent": 5926018,
+    "events": [],
+    "alive": true,
+    "stats_ok": true
+   }
+  }
+ }
+]

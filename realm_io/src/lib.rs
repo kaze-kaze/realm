@@ -55,6 +55,7 @@ mod mem_copy;
 mod bidi_copy;
 
 pub use buf::{AsyncIOBuf, CopyBuffer};
+pub use portable_atomic::AtomicU64;
 pub use bidi_copy::{bidi_copy_buf, bidi_copy_buf_with_timeout};
 pub use mem_copy::{bidi_copy, bidi_copy_with_timeout, buf_size, set_buf_size};
 

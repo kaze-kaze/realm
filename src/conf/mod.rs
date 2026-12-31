@@ -18,9 +18,13 @@ pub use net::{NetConf, NetInfo};
 
 mod endpoint;
 pub use endpoint::{EndpointConf, EndpointInfo};
+pub(crate) use endpoint::warn;
 
 mod failover;
 pub use failover::FailoverConf;
+
+mod stats;
+pub use stats::StatsConf;
 
 mod legacy;
 pub use legacy::LegacyConf;
@@ -72,6 +76,10 @@ pub struct FullConf {
     pub network: NetConf,
 
     pub endpoints: Vec<EndpointConf>,
+
+    #[serde(default)]
+    #[serde(skip_serializing_if = "StatsConf::is_empty")]
+    pub stats: StatsConf,
 }
 
 type UnknownKeys = BTreeSet<String>;
@@ -93,6 +101,7 @@ struct CheckedConf {
     dns: Checked<DnsConf>,
     network: Checked<NetConf>,
     endpoints: Vec<CheckedEndpoint>,
+    stats: Checked<StatsConf>,
     unknown: UnknownKeys,
 }
 
@@ -163,8 +172,10 @@ macro_rules! checked_table {
 
 // Keep the declaration order from v3.2.0 for positional tables. Nested maps
 // still use the checked visitors so their unknown keys can be reported.
-checked_table!(CheckedConf, FullConf, [log: default, dns: default, network: default, endpoints: required], |unknown| {
-    CheckedConf { log, dns, network, endpoints, unknown }
+checked_table!(CheckedConf, FullConf, [
+    log: default, dns: default, network: default, endpoints: required, stats: default
+], |unknown| {
+    CheckedConf { log, dns, network, endpoints, stats, unknown }
 });
 checked_table!(CheckedEndpoint, EndpointConf, [
     listen: required, remote: required, extra_remotes: default, balance: default, failover: default, through: default,
@@ -184,6 +195,9 @@ checked_table!(CheckedEndpoint, EndpointConf, [
 checked_table!(Checked<LogConf>, LogConf, [level: default, output: default], |unknown| {
     Checked { values: LogConf { level, output }, unknown }
 }, sequence LogConf);
+checked_table!(Checked<StatsConf>, StatsConf, [file: default], |unknown| {
+    Checked { values: StatsConf { file }, unknown }
+}, sequence StatsConf);
 checked_table!(Checked<DnsConf>, DnsConf, [mode: default, min_ttl: default, max_ttl: default, cache_size: default, protocol: default, nameservers: default], |unknown| {
     Checked { values: DnsConf { mode, min_ttl, max_ttl, cache_size, protocol, nameservers }, unknown }
 }, sequence DnsConf);
@@ -214,6 +228,7 @@ impl CheckedConf {
         report(self.log.unknown, "", "log.");
         report(self.dns.unknown, "", "dns.");
         report(self.network.unknown, "", "network.");
+        report(self.stats.unknown, "", "stats.");
 
         let endpoints = self
             .endpoints
@@ -233,6 +248,7 @@ impl CheckedConf {
             dns: self.dns.values,
             network: self.network.values,
             endpoints,
+            stats: self.stats.values,
         }
     }
 }
@@ -245,6 +261,7 @@ impl FullConf {
             dns,
             network,
             endpoints,
+            stats: StatsConf::default(),
         }
     }
 
@@ -313,6 +330,9 @@ impl FullConf {
         self.dns.take_field(&other.dns);
         self.network.take_field(&other.network);
         self.endpoints.extend(other.endpoints);
+        if self.stats.is_empty() {
+            self.stats = other.stats;
+        }
     }
 
     pub fn add_endpoint(&mut self, endpoint: EndpointConf) -> &mut Self {
@@ -399,6 +419,60 @@ mod tests {
             warnings,
             ["endpoint 127.0.0.1:0: unknown key network.use_udpp, ignored"]
         );
+    }
+
+    #[test]
+    fn stats_is_read_from_every_format() {
+        let endpoint = r#"["127.0.0.1:0", "127.0.0.1:0"]"#;
+        for input in [
+            format!(r#"{{"stats": {{"file": "/run/x.json"}}, "endpoints": [{endpoint}]}}"#),
+            format!(r#"[[], [], [], [{endpoint}], ["/run/x.json"]]"#),
+            "[[endpoints]]\nlisten = '127.0.0.1:0'\nremote = '127.0.0.1:0'\n[stats]\nfile = '/run/x.json'".into(),
+        ] {
+            let conf = FullConf::parse(&input, |msg| panic!("unexpected warning: {msg}")).unwrap();
+            assert_eq!(conf.stats.build(), Some("/run/x.json".into()), "input {input}");
+        }
+        let input = format!(r#"{{"endpoints": [{endpoint}]}}"#);
+        assert_eq!(FullConf::from_conf_str(&input).unwrap().stats.build(), None);
+
+        let input = r#"{
+            "stats": {"fille": "/run/x.json"},
+            "endpoints": [{"listen": "127.0.0.1:0", "remote": "127.0.0.1:0", "stats": {"file": "/run/x.json"}}]
+        }"#;
+        let mut warnings = Vec::new();
+        let conf = FullConf::parse(input, |msg| warnings.push(msg)).unwrap();
+        assert!(conf.stats.is_empty());
+        assert_eq!(
+            warnings,
+            [
+                "unknown key stats.fille, ignored",
+                "endpoint 127.0.0.1:0: unknown key stats, ignored",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_first_stats_file_wins() {
+        let part = |file: Option<&str>| FullConf {
+            stats: StatsConf {
+                file: file.map(Into::into),
+            },
+            ..Default::default()
+        };
+        let mut conf = part(None);
+        for file in [None, Some("a"), Some("b"), None] {
+            conf.take_fields(part(file));
+        }
+        assert_eq!(conf.stats.file.as_deref(), Some("a"));
+    }
+
+    #[test]
+    #[should_panic(expected = "stats.file must not be empty")]
+    fn an_empty_stats_file_is_refused() {
+        StatsConf {
+            file: Some(String::new()),
+        }
+        .build();
     }
 
     #[test]

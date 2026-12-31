@@ -11,6 +11,7 @@
 | `iphash-review/` | v3.1.1 之后的修复分支：IP 哈希重做、UDP 和配置的几处修复 | IP 哈希的实测分布（`iphash-dist.json`，`lab/iphash_dist.py`）；全量回归（`fo.json`、`lb.json`、`ex.json`、`multi.json`）；顺序平衡的短连接对照（`perf-ab.json`）；`lb-run1.json` 是负载均衡回归的第一遍，LB-08 因测量噪声没过，见报告 8.3 |
 | `v321/` | v3.2.0 与 v3.2.1 的最终提交 `cbead5c`（文件名里的 `old` 与 `new`） | 报告第十节的原始数据。故障复现脚本的输出（`noport-*`、`bindfail-*`、`lostwake-*`、`halfclose-*`、`startup-*`）；吞吐（`perf-udp.json`、`perf-tcp-bulk.json`、`perf.log` 是最终提交的，`perf-tcp-bulk-e5de2f0.json`、`perf-e5de2f0.log`、`perf-*3ec6011*.json` 是前两个候选提交的）；本机回环上对测试台两个场景的复现（`herd-local.txt`、`teardown.txt`）；黑盒对照的汇总（`blackbox-*`，被测的是 `e5de2f0`）；测试台回归在托管 runner 上的结果 `lab/`：`e5de2f0/` 是第一遍，`e5de2f0-followup/` 是 EX-02、EX-07 与 v3.2.0 的同机对照，`cbead5c/` 是修掉协作预算问题之后的第二遍，`cbead5c/control/` 是它的同机对照 |
 | `v330/` | v3.3.0 的候选提交 `bb02321` | 报告第十一节：避开名单的场景（`avoid.json`）和四套原有场景的回归（`fo.json`、`lb.json`、`multi.json`、`ex.json`；`lb-run1.json` 是负载均衡的第一遍，LB-05 没过，见报告 11.2） |
+| `stats/` | v3.4.0 的候选 | 报告第十二节：五套场景的回归；`ex07-*` 是 EX-07 打开计量和 v3.3.0 的交替对照 |
 
 `perf-ab.json`、`stuck-*.json`、`zero-window.json`、`flap2.json`、`soak-tcp.json`、`soak-udp.json` 是在加入 UDP 串包修复（问题 8）之前的那次构建上测的。那次修复只改了 UDP 上游套接字的一个选项，这几项测量涉及的代码没有再变。`final/` 里的全量回归、吞吐表、`perf-tcp.json`、`soak.json` 和 `soak-ctl-*.json` 则是在含问题 8 修复的构建上测的。
 

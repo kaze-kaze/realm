@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
 """Loopback A/B of two realm binaries: udp up / down (1 and 4 clients), tcp bulk, tcp short connections.
 Order-balanced rounds (ABBA). Reports throughput and the relay's cpu time per unit of work.
-Usage: ab.py OLD NEW [rounds] [fot]"""
+Usage: ab.py OLD NEW [rounds] [fot]
+AB_ONLY=word runs the tests with that word in their name, AB_WIN=seconds sets the udp window.
+AB_STATS=dir starts NEW with stats.file in that directory; give the same binary twice to
+see what counting costs."""
 import json, multiprocessing as mp, os, socket, statistics, subprocess, sys, threading, time
 
 OLD, NEW = sys.argv[1], sys.argv[2]
 ROUNDS = int(sys.argv[3]) if len(sys.argv) > 3 else 4
 FOT = sys.argv[4] if len(sys.argv) > 4 else None
 LP, RP = 39400, 39401
-WIN = 3.0            # measured window, seconds
+WIN = float(os.environ.get("AB_WIN", 3))  # measured udp window, seconds
+STATS = os.environ.get("AB_STATS")
 PKT = 1400
 TICK = os.sysconf("SC_CLK_TCK")
 DEVNULL = subprocess.DEVNULL
@@ -20,8 +24,14 @@ def cpu(pid):
     return (int(f[11]) + int(f[12])) / TICK
 
 
-def start(binary):
-    p = subprocess.Popen([binary, "-u", "-l", f"127.0.0.1:{LP}", "-r", f"127.0.0.1:{RP}"], stdout=DEVNULL, stderr=DEVNULL)
+def start(tag):
+    args = ["-u", "-l", f"127.0.0.1:{LP}", "-r", f"127.0.0.1:{RP}"]
+    if STATS and tag == "new":
+        conf = {"stats": {"file": f"{STATS}/stats.json"}, "network": {"use_udp": True},
+                "endpoints": [{"listen": args[2], "remote": args[4]}]}
+        args = ["-c", f"{STATS}/realm.json"]
+        json.dump(conf, open(args[1], "w"))
+    p = subprocess.Popen([{"old": OLD, "new": NEW}[tag], *args], stdout=DEVNULL, stderr=DEVNULL)
     time.sleep(0.6)
     assert p.poll() is None, "relay exited"
     return p
@@ -78,9 +88,9 @@ def count(sock, t0, t1, out, idx):
     out[idx] = n
 
 
-def udp_up(binary, nclients):
+def udp_up(tag, nclients):
     back = udp(("127.0.0.1", RP), 4 << 20)
-    r = start(binary)
+    r = start(tag)
     senders = [mp.Process(target=flood, args=([("127.0.0.1", LP)] * 1, PKT, WIN + 2.0)) for _ in range(nclients)]
     for s in senders:
         s.start()
@@ -96,10 +106,10 @@ def udp_up(binary, nclients):
     return out[0], c1 - c0
 
 
-def udp_down(binary, nclients):
+def udp_down(tag, nclients):
     back = udp(("127.0.0.1", RP))
     back.settimeout(2)
-    r = start(binary)
+    r = start(tag)
     clients = [udp(("127.0.0.1", 0), 4 << 20) for _ in range(nclients)]
     for c in clients:
         c.sendto(b"hello", ("127.0.0.1", LP))
@@ -129,11 +139,11 @@ def udp_down(binary, nclients):
     return sum(out), c1 - c0
 
 
-def tcp_bulk(binary, upload):
+def tcp_bulk(tag, upload):
     GIB = 2
     ls = socket.socket(); ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     ls.bind(("127.0.0.1", RP)); ls.listen(8)
-    r = start(binary)
+    r = start(tag)
     buf = b"x" * (1 << 20)
     res = {}
 
@@ -172,10 +182,10 @@ def tcp_bulk(binary, upload):
     return n * 8 / dt / 1e9, (c1 - c0) / GIB
 
 
-def tcp_churn(binary):
+def tcp_churn(tag):
     srv = subprocess.Popen([FOT, "srv", "tag=A", f"tcp=127.0.0.1:{RP}", "threads=2"], stdout=DEVNULL, stderr=DEVNULL)
     time.sleep(0.4)
-    r = start(binary)
+    r = start(tag)
     c0 = cpu(r.pid)
     out = subprocess.run([FOT, "churn", f"target=127.0.0.1:{LP}", "conns=32", "secs=4", "size=64", "threads=2"],
                          capture_output=True, text=True).stdout
@@ -199,10 +209,10 @@ if FOT:
 only = os.environ.get("AB_ONLY")
 runs = {k: {"old": [], "new": []} for k in TESTS if not only or only in k}
 for i in range(ROUNDS):
-    order = [("old", OLD), ("new", NEW)] if i % 2 == 0 else [("new", NEW), ("old", OLD)]
+    order = ["old", "new"] if i % 2 == 0 else ["new", "old"]
     for name in runs:
-        for tag, binary in order:
-            m = TESTS[name](binary)
+        for tag in order:
+            m = TESTS[name](tag)
             runs[name][tag].append(m)
             print(i, name, tag, [round(x, 2) for x in m], flush=True)
 

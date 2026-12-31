@@ -2,6 +2,7 @@ use std::io::{Error, ErrorKind};
 use std::net::SocketAddr;
 use std::pin::pin;
 use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 
 use futures::future::{Either, select};
@@ -495,6 +496,9 @@ async fn associate_and_relay_with(
                     .unwrap_or(false)
             })
             .await;
+            if let Some(traffic) = &conn_opts.traffic {
+                traffic.udp.up.fetch_add(stats.bytes, Relaxed);
+            }
             if let Some(e) = stats.error {
                 if let Some(suppressed) = SEND_LOG.allow() {
                     log::error!(
@@ -584,6 +588,9 @@ async fn send_back(
                 let pkts = registry.iter().map(|pkt| pkt.ref_with_addr(&laddr_s));
                 let mut budget = SendBudget::new(CLIENT_WAIT);
                 let stats = batched::send_all(&lsock, pkts, conn_opts.udp_no_fragment, &mut budget).await;
+                if let Some(traffic) = &conn_opts.traffic {
+                    traffic.udp.down.fetch_add(stats.bytes, Relaxed);
+                }
                 if let Some(e) = stats.error {
                     if let Some(suppressed) = SEND_LOG.allow() {
                         log::error!(
@@ -623,7 +630,7 @@ mod tests {
     use std::cell::RefCell;
     use std::future::Future;
     use std::net::UdpSocket as StdUdpSocket;
-    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    use std::sync::atomic::AtomicUsize;
 
     type ReceiveHook = Box<dyn FnMut(usize)>;
 
@@ -912,8 +919,10 @@ mod tests {
         let old_peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let current_peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let laddr = client.local_addr().unwrap();
+        let traffic = crate::traffic::Traffic::default();
         let opts = ConnectOpts {
             associate_timeout: 1,
+            traffic: Some(traffic.clone()),
             ..Default::default()
         };
         let failover = Some(Failover::start(
@@ -967,6 +976,7 @@ mod tests {
                 .unwrap();
             assert_eq!((n, byte), (1, *b"r"));
         }
+        assert_eq!(traffic.udp.down.load(Relaxed), u64::from(!stale));
     }
 
     #[tokio::test(start_paused = true)]

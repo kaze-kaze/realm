@@ -243,15 +243,15 @@ where
 pub async fn try_bidi_zero_copy_with_pipes<A, B>(
     a: &mut A,
     b: &mut B,
-    forward: crate::Pipe,
-    reverse: crate::Pipe,
+    forward: CopyBuffer<crate::Pipe, A, B>,
+    reverse: CopyBuffer<crate::Pipe, B, A>,
     timeout: Option<Duration>,
 ) -> Result<Option<(u64, u64)>>
 where
     A: AsyncRead + AsyncWrite + crate::AsyncRawIO + Unpin,
     B: AsyncRead + AsyncWrite + crate::AsyncRawIO + Unpin,
 {
-    let mut copy = BidiCopy::new(a, b, CopyBuffer::new(forward), CopyBuffer::new(reverse), timeout);
+    let mut copy = BidiCopy::new(a, b, forward, reverse, timeout);
     match (&mut copy).await {
         Ok(counts) => Ok(Some(counts)),
         Err(e) if e.kind() == ErrorKind::InvalidInput && copy.a_to_b.can_retry() && copy.b_to_a.can_retry() => Ok(None),

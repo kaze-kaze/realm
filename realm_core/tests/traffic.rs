@@ -4,12 +4,12 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::time::{Instant, sleep, timeout};
 
 use realm_core::endpoint::{ConnectOpts, Endpoint, RemoteAddr};
 use realm_core::traffic::{Flow, Traffic};
-use realm_core::tcp;
+use realm_core::{tcp, udp};
 
 fn endpoint(remote: SocketAddr, opts: ConnectOpts) -> (Endpoint, Traffic) {
     let traffic = Traffic::default();
@@ -147,6 +147,31 @@ async fn zero_half_close_keeps_the_other_direction() {
         client.shutdown().await.unwrap();
         assert_eq!(server.read(&mut [0]).await.unwrap(), 0);
         expect(&traffic.tcp, (0, 3)).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn udp_bytes_are_counted_by_direction() {
+    limit(async {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (endpoint, traffic) = endpoint(server.local_addr().unwrap(), Default::default());
+        let lis = udp::bind(&endpoint).unwrap();
+        let relay = lis.local_addr().unwrap();
+        tokio::spawn(udp::run(lis, endpoint));
+
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut buf = vec![0; 1 << 16];
+        // beyond 1500 bytes a datagram takes a second buffer in the relay
+        for (up, down) in [(11, 23), (1600, 4000)] {
+            client.send_to(&vec![7; up], relay).await.unwrap();
+            let (n, peer) = server.recv_from(&mut buf).await.unwrap();
+            assert_eq!(n, up);
+            server.send_to(&vec![7; down], peer).await.unwrap();
+            assert_eq!(client.recv(&mut buf).await.unwrap(), down);
+        }
+        expect(&traffic.udp, (1611, 4023)).await;
+        assert_eq!(read(&traffic.tcp), (0, 0));
     })
     .await;
 }

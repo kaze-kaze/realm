@@ -96,7 +96,9 @@ async fn tcp_bytes_survive_a_reset() {
         }
         client.set_zero_linger().unwrap();
         drop(client);
-        while let Ok(n @ 1..) = server.read(&mut buf).await {
+        // With full buffers macOS can lose the reset, also without a relay in between.
+        let quiet = Duration::from_millis(500);
+        while let Ok(Ok(n @ 1..)) = timeout(quiet, server.read(&mut buf)).await {
             received += n;
         }
         let (up, down) = read(&traffic.tcp);
